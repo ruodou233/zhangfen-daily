@@ -2,7 +2,7 @@
 import { chromeUA } from './browser.mjs';
 
 export const UA = chromeUA();
-const TIMEOUT = 20_000;
+const TIMEOUT = 90_000;
 
 // 返回 Response；网络错误、超时抛错，HTTP 状态码不判断
 export function request(url, { headers = {}, timeout = TIMEOUT, ...init } = {}) {

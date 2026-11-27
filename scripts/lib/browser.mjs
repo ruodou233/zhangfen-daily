@@ -8,6 +8,10 @@ import path from 'node:path';
 const APP = '/Applications/Google Chrome.app';
 const BINARY = `${APP}/Contents/MacOS/Google Chrome`;
 const DEFAULT_PROFILE = path.join(os.homedir(), 'Library/Application Support/Google/Chrome');
+// 新榜、友望只能微信扫码登录，登录态放在另一个 Chrome profile（默认 agent-chrome 的专用 profile，ZF_LOGIN_PROFILE 可改）。
+// 那里有这两个站的 Cookie 时，用它替换日常 Chrome 里的
+const LOGIN_PROFILE = process.env.ZF_LOGIN_PROFILE || path.join(os.homedir(), '.agent-chrome/profile');
+const LOGIN_SITES = ['newrank.cn', 'youwant.cn'];
 const PAGE_TIMEOUT = 45_000;
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
@@ -42,7 +46,17 @@ export async function launchBrowser({ chromeProfile = DEFAULT_PROFILE } = {}) {
   try {
     // sqlite 在线备份拿一致快照，日常 Chrome 开着也没关系
     fs.mkdirSync(path.join(dir, 'Default'));
-    execFileSync('sqlite3', [`file:${src}?mode=ro`, `.backup '${path.join(dir, 'Default/Cookies')}'`], { stdio: 'ignore', timeout: 20_000 });
+    const db = path.join(dir, 'Default/Cookies');
+    execFileSync('sqlite3', [`file:${src}?mode=ro`, `.backup '${db}'`], { stdio: 'ignore', timeout: 20_000 });
+    const login = path.join(LOGIN_PROFILE, 'Default/Cookies');
+    if (fs.existsSync(login)) {
+      const tmp = path.join(dir, 'login-cookies');
+      execFileSync('sqlite3', [`file:${login}?mode=ro`, `.backup '${tmp}'`], { stdio: 'ignore', timeout: 20_000 });
+      const sql = LOGIN_SITES.map((s) => `DELETE FROM main.cookies WHERE host_key LIKE '%${s}' AND EXISTS (SELECT 1 FROM a.cookies WHERE host_key LIKE '%${s}');
+        INSERT OR REPLACE INTO main.cookies SELECT * FROM a.cookies WHERE host_key LIKE '%${s}';`).join('\n');
+      execFileSync('sqlite3', [db, `ATTACH '${tmp}' AS a;\n${sql}`], { stdio: 'ignore', timeout: 20_000 });
+      fs.rmSync(tmp);
+    }
 
     proc = spawn(BINARY, [
       '--headless=new',
@@ -50,6 +64,8 @@ export async function launchBrowser({ chromeProfile = DEFAULT_PROFILE } = {}) {
       `--user-data-dir=${dir}`,
       `--user-agent=${chromeUA()}`,
       '--disable-blink-features=AutomationControlled',
+      // Chrome 158 起把 Cookie 加密密钥绑定到 user-data-dir，复制过来的日常 Cookie 解不开就整表删掉；关掉这项才能沿用登录态
+      '--disable-features=KeychainKeyProviderUserDataDirProtection',
       '--no-first-run',
       '--no-default-browser-check',
       '--disable-sync',

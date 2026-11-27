@@ -1,5 +1,8 @@
-// 快手：新榜快手涨粉日榜（要新榜登录态；没登录退回新快免登录预览，只有近 7 天涨粉前 3）
-// → 按快手号（或缓存的主页 id）在浏览器里打开快手直播站主页（免登录），页面接口给出 userId 复核身份、首屏作品
+// 快手：磁力聚星（快手官方达人营销平台）「涨粉黑马榜」，免登录 HTTP，分垂类，每天 18 点更新
+// → 榜单只给昵称、聚星 starId 和头像；头像文件名里编码了快手数字 userId
+// → 快手所有网页入口（直播站、H5 分享页、新版主站）用数字 userId 开别人主页都要滑块验证码，用快手号开不用。
+//   所以先换快手号：缓存 → 新快账号详情（新榜登录，每天 10 次）→ 快手直播站站内搜索（要登录快手）
+// → 按快手号在浏览器里打开快手直播站主页（免登录），页面接口给出 userId 复核身份、首屏作品
 // → 代表作再开 www.kuaishou.com 作品页补描述和精确发布时间 → 文案 = 描述 + 视频转写。
 import fs from 'node:fs';
 import path from 'node:path';
@@ -13,18 +16,14 @@ const PUBLIC = /live_api\/profile\/public/;
 const USER = /live_api\/baseuser\/userinfo\/byid/;
 const SEARCH = /live_api\/search\/author/;
 
-// 两个榜单接口同一个后端、同样的字段；N-Token 是前端包里的公开常量
-const RANKS = {
-  day: {
-    api: 'https://gw.newrank.cn/api/mainRank/nr/mainRank/new/rank/ksRiseFansRank',
-    token: '3b2f8f99af0545cc989cfae76477d9bf', origin: 'https://www.newrank.cn',
-    url: 'https://www.newrank.cn/rankfans/kuaishou', period: '日榜', sort: 'addFanCountYesterdayRecent',
-  },
-  preview: {
-    api: 'https://gw.newrank.cn/api/xk/xdnphb/nr/cloud/ks/rank/accountWithHotCount',
-    token: '96a7725673b545599bb1ec18898ad603', origin: 'https://xk.newrank.cn',
-    url: 'https://xk.newrank.cn/account/singleRank/fansUp', period: '滚动7日', sort: 'addFanCountSevenRecent',
-  },
+// 涨粉黑马榜：hotId 104，starType 1 = 短视频达人（4 是直播达人）。页面在 k.kuaishou.com 首页「达人热榜」
+const HOT = 'https://k.kuaishou.com/rest/web/hot/star/list';
+const HOT_PAGE = 'https://k.kuaishou.com/';
+
+// 聚星达人垂类标签 id（接口返回的 starTags）；'全部' 不传标签
+export const CATEGORIES = {
+  全部: null, 教育: 685, 母婴: 676, 科技: 686, 财经: 690, 健康: 684, 生活: 677, 美食: 673, 情感: 696, 搞笑: 695,
+  游戏: 671, 汽车: 678, 美妆: 670, 时尚: 675, 读书: 689, 三农: 694, 人文: 697, 科学与法律: 693, 萌宠: 691, 体育运动: 680, 旅游: 679,
 };
 
 const cstISO = (ms) => new Date(ms + CST).toISOString().replace(/\.\d+Z$/, '+08:00');
@@ -33,86 +32,104 @@ const num = (s) => {
   const m = String(s ?? '').replace(/[,+\s]/g, '').match(/^([\d.]+)(w|万|亿)?$/i);
   return m ? Math.round(parseFloat(m[1]) * ({ w: 1e4, 万: 1e4, 亿: 1e8 }[m[2]?.toLowerCase()] ?? 1)) : null;
 };
-
-async function rank(ctx, r, cookie = '', type = '') {
-  const res = await ctx.http.request(r.api, {
-    method: 'POST',
-    headers: { 'N-Token': r.token, 'Content-Type': 'application/json;charset=UTF-8', Origin: r.origin, Referer: `${r.origin}/`, Cookie: cookie },
-    body: JSON.stringify({ start: 1, size: 20, sort: r.sort, type }),
-  });
-  return res.json();
-}
-
-// 新榜快手涨粉榜的分类：请求体 type 直接传中文名（取自新榜前端），'' 为全部。新快免登录预览不认 type，所以分类榜必须登录
-export const CATEGORIES = Object.fromEntries(['搞笑', '情感', '美食', '娱乐', '游戏', '萌宠', '才艺', '健康', '运动', '旅游', '二次元',
-  '时尚', '母婴', '教育', '汽车', '家居', '科技', '文化', '生活'].map((x) => [x, x]));
+// 头像 .../uhead/AB/2026/10/27/01/BMjAy..._s.jpg：B 之后的 base64 是「上传时间_userId_…」
+const userIdOf = (headUrl) => {
+  const b64 = String(headUrl).match(/\/B([A-Za-z0-9+/=]+)_s\./)?.[1];
+  return (b64 && Buffer.from(b64, 'base64').toString('latin1').match(/^\d{14}_(\d+)_/)?.[1]) ?? null;
+};
 
 export async function board(ctx, { category } = {}) {
-  const type = category == null ? '' : CATEGORIES[category];
-  if (type == null) throw new Error(`新榜快手涨粉榜没有「${category}」这个分类（可选：${Object.keys(CATEGORIES).join('、')}）`);
-  // 新榜主站的快手涨粉榜对注册用户免费，登录态从日常 Chrome 复制
-  const cookie = await (await ctx.browser()).cookieHeader('gw.newrank.cn');
-  let r = RANKS.day;
-  let res = await rank(ctx, r, cookie, type);
-  if (res.code === 401 && type) throw new Error(`快手「${category}」涨粉榜要新榜登录（在日常 Chrome 登录 newrank.cn 后重跑）`);
-  if (res.code === 401) {
-    ctx.log('新榜未登录，拿不到快手涨粉日榜；改用新快免登录预览（近 7 天涨粉前 3）。在日常 Chrome 登录 newrank.cn 后重跑即可取日榜');
-    r = RANKS.preview;
-    res = await rank(ctx, r);
-  }
-  const list = res.data?.list;
-  if (res.code !== 2000 || !list?.length) throw new Error(`新榜快手涨粉榜返回 code=${res.code} ${res.msg ?? ''}`.trim());
-  // rank_date（每行也有 rankDate）是数据所属日期，近 7 天榜是窗口结束日；接口每天中午前后更新
-  const date = String(res.data.rank_date ?? list[0].rankDate ?? '').slice(0, 10);
-  if (!/^\d{4}-\d{2}-\d{2}$/.test(date)) throw new Error('新榜快手涨粉榜没有 rank_date，无法确认榜期');
+  const tag = category == null ? null : CATEGORIES[category];
+  if (tag === undefined) throw new Error(`聚星涨粉黑马榜没有「${category}」这个分类（可选：${Object.keys(CATEGORIES).join('、')}）`);
+  const res = await ctx.http.json(HOT, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', Origin: 'https://k.kuaishou.com', Referer: HOT_PAGE },
+    body: JSON.stringify({ hotId: 104, starTagIds: tag ? [tag] : [], starType: 1 }),
+  });
+  const list = res.data?.starList;
+  if (res.result !== 1 || !list?.length) throw new Error(`聚星涨粉黑马榜返回 result=${res.result} ${res.error_msg ?? ''}`.trim());
+  // createTime 是这一期的生成时间（每天北京时间 18 点），数据截至前一天。
+  // 排序是聚星「发展力指数」：近期粉丝增长量、增长率、活跃粉丝占比综合打分，不是单日涨粉数
+  const date = cstISO(res.data.createTime - DAY).slice(0, 10);
   return {
     date,
-    period: type ? `${r.period}·${category}` : r.period,
-    url: r.url,
+    period: category && tag ? `涨粉指数榜·${category}` : '涨粉指数榜',
+    url: HOT_PAGE,
     entries: list.slice(0, ctx.opts.top).map((x, i) => ({
-      rank: i + 1, name: x.name, gain: num(x[r.sort]), followers: num(x.fan),
-      ref: { userId: String(x.userId), kwaiId: x.kwaiId || null },
+      rank: i + 1, name: x.name,
+      gain: x.fansIncreaseNum || null, // 免登录时恒为 0，给 null；排名按涨粉指数
+      score: x.videoDevelopIndex ?? null,
+      followers: x.fansNumber ?? null,
+      ref: { starId: String(x.starId), userId: userIdOf(x.headUrl) },
     })),
   };
 }
 
-// 打开快手直播站主页（免登录）。页面自己带签名请求用户信息和首屏作品；id 可以是快手号或 eid，
-// 用户信息里的 originUserId 就是榜单给的数字 userId。直接 HTTP 调这两个接口没几次就会弹验证码
+// 打开快手直播站主页（免登录）。页面自己带签名请求用户信息和首屏作品；id 是快手号或 eid（数字 userId 会弹验证码），
+// 用户信息里的 originUserId 就是数字 userId。直接 HTTP 调这两个接口没几次就会弹验证码
 async function profile(ctx, id) {
   const page = await (await ctx.browser()).open(`${LIVE}/profile/${encodeURIComponent(id)}`, { capture: [USER, PUBLIC], waitMs: 0 });
   const got = (re) => page.responses.find((r) => re.test(r.url))?.body?.data;
   try {
     await page.waitFor(() => got(USER) && got(PUBLIC), 20_000).catch(() => null);
-    return { user: got(USER)?.userInfo, feed: got(PUBLIC) };
+    return { user: got(USER)?.userInfo, feed: got(PUBLIC), captcha: got(USER)?.result === 400002 };
   } finally {
     await page.close();
   }
 }
 
-// 榜单 userId → 直播站主页 id。按 userId 缓存在 <out>/cache/kuaishou_user.json，每次打开主页时用 userId 复核
+// 新快（新榜快手版）账号详情：按数字 userId 给快手号。要新榜登录态（agent-chrome 专用 profile 里的 newrank.cn），
+// 免费账号每天 10 次（code 4014 = 用完）。没设快手号的作者这里给空串
+const XK_DETAIL = 'https://gw.newrank.cn/api/xk/xdnphb/nr/cloud/ks/account/accountDetailSearch';
+let xkLeft = true;
+async function kwaiIdOf(ctx, userId) {
+  if (!xkLeft) return { why: '新快今天的 10 次查询已用完' };
+  const cookie = await (await ctx.browser()).cookieHeader('gw.newrank.cn');
+  if (!/(^|; )token=/.test(cookie)) return { why: '新榜未登录' };
+  const res = await ctx.http.json(XK_DETAIL, {
+    method: 'POST',
+    headers: { 'N-Token': '96a7725673b545599bb1ec18898ad603', 'Content-Type': 'application/json;charset=UTF-8', Origin: 'https://xk.newrank.cn', Referer: 'https://xk.newrank.cn/', Cookie: cookie },
+    body: JSON.stringify({ uid: userId }),
+  });
+  if (res.code === 4014) { xkLeft = false; return { why: '新快今天的 10 次查询已用完' }; }
+  if (res.code !== 2000) return { why: `新快返回 code=${res.code} ${res.msg ?? ''}`.trim() };
+  const p = res.data?.profile;
+  if (String(p?.userId) !== userId) return { why: '新快没收录这个账号' };
+  return p.kwaiId ? { kwaiId: p.kwaiId } : { why: '作者没设快手号' };
+}
+
+// 榜单 userId → 直播站主页 id（快手号）。按 userId 缓存在 <out>/cache/kuaishou_user.json，每次打开主页时用 userId 复核。
+// 缓存里没有的作者：先问新快要快手号，再退到快手直播站站内搜昵称（要登录快手）。
+// 新快说没设快手号的记成空串，以后不再占新快的查询次数（作者后来设了快手号的话，删掉这一行即可重查）
 async function resolve(ctx, entry) {
-  const { userId, kwaiId } = entry.ref;
+  const { userId } = entry.ref;
+  if (!userId) throw new Error('聚星榜单的头像里没有快手 userId，认不出是谁');
   const file = path.join(ctx.opts.out, 'cache', 'kuaishou_user.json');
   const cache = fs.existsSync(file) ? JSON.parse(fs.readFileSync(file, 'utf8')) : {};
+  const save = (id) => {
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    fs.writeFileSync(file, JSON.stringify({ ...cache, [userId]: id }, null, 1));
+  };
+  const xk = userId in cache ? { why: cache[userId] ? '' : '作者没设快手号' } : await kwaiIdOf(ctx, userId).catch((e) => ({ why: `新快查询失败：${e.message}` }));
+  if (xk.kwaiId) ctx.log(`${entry.name}：新快查到快手号 ${xk.kwaiId}`);
+  if (xk.why === '作者没设快手号' && !(userId in cache)) save('');
   let found;
-  for (const id of new Set([cache[userId], kwaiId].filter(Boolean))) {
+  for (const id of new Set([cache[userId], xk.kwaiId].filter(Boolean))) {
     const p = await profile(ctx, id);
     if (String(p.user?.originUserId) === userId) { found = { id, ...p }; break; }
-    ctx.log(`${entry.name}：${id} 的主页${p.user?.originUserId ? `是 userId=${p.user.originUserId}` : '不存在或没打开'}，不是 ${userId}`);
+    ctx.log(`${entry.name}：${id} 的主页${p.captcha ? '弹了验证码' : p.user?.originUserId ? `是 userId=${p.user.originUserId}` : '不存在或没打开'}，不是 ${userId}`);
   }
-  found ??= await searchUser(ctx, entry);
-  if (cache[userId] !== found.id) {
-    fs.mkdirSync(path.dirname(file), { recursive: true });
-    fs.writeFileSync(file, JSON.stringify({ ...cache, [userId]: found.id }, null, 1));
-  }
+  found ??= await searchUser(ctx, entry, file, xk.why || '缓存里的快手号对不上');
+  if (cache[userId] !== found.id) save(found.id);
   return found;
 }
 
-// 没设快手号的作者只能站内搜昵称；快手直播站的作者搜索要登录（登录后的结果未实测，候选一律打开主页用 userId 复核）
-async function searchUser(ctx, entry) {
+// 快手直播站的作者搜索要登录（登录后的结果未实测，候选一律打开主页用 userId 复核）
+async function searchUser(ctx, entry, file, why) {
   const session = await ctx.browser();
   if (!(await session.cookieHeader('live.kuaishou.com')).includes('kuaishou.live.web_st=')) {
-    throw new Error(`没有可用的快手号，免登录无法从 userId=${entry.ref.userId} 找到主页（日常 Chrome 登录 live.kuaishou.com 后可站内搜索）`);
+    throw new Error(`找不到 ${entry.name}（userId=${entry.ref.userId}）的快手主页：${why}；`
+      + `快手网页免登录按数字 id 开主页要验证码，站内搜索要登录。知道快手号的话在 ${file} 里加 "${entry.ref.userId}": "<快手号>"`);
   }
   const page = await session.open(`${LIVE}/search/?keyword=${encodeURIComponent(entry.name)}`, { capture: [SEARCH], waitMs: 0 });
   let list;

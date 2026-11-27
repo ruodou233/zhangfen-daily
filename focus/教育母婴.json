@@ -9,7 +9,9 @@
   "channels:教育",
   "channels:母婴育儿",
   "kuaishou:教育",
-  "kuaishou:母婴"
+  "kuaishou:母婴",
+  "wechat:教育",
+  "wechat:母婴育儿"
  ],
  "accounts": []
 }

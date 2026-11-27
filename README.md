@@ -1,8 +1,8 @@
 # 涨粉榜日报｜Daily Creator-Growth Digest across Chinese & Global Platforms
 
-Collect daily creator-growth leaderboards from Bilibili, Douyin, Xiaohongshu, Kuaishou, YouTube and X (plus a popularity chart for WeChat Channels), then fetch each rising creator's recent works, metrics, scripts (subtitles, speech transcripts, post text) and top comments into one daily report.
+Collect daily creator-growth leaderboards from Bilibili, Douyin, Xiaohongshu, Kuaishou, YouTube and X (plus popularity charts for WeChat Channels and WeChat Official Accounts), then fetch each rising creator's recent works, metrics, scripts (subtitles, speech transcripts, post text) and top comments into one daily report.
 
-每天谁在涨粉？靠的是哪条作品？作品里说了什么，观众又在评论什么？这个 Skill 把 B站、抖音、小红书、快手、YouTube、X 的涨粉榜和视频号热度榜的前列作者拉下来，找到他们榜期附近的作品和数据，再把代表作的文案取齐（平台字幕、口播转写、笔记和推文正文），生成一份能直接读的日报。Agent 读完文案，在日报末尾写几段观察。
+每天谁在涨粉？靠的是哪条作品？作品里说了什么，观众又在评论什么？这个 Skill 把 B站、抖音、小红书、快手、YouTube、X 的涨粉榜和视频号、公众号热度榜的前列作者拉下来，找到他们榜期附近的作品和数据，再把代表作的文案取齐（平台字幕、口播转写、笔记、推文和公众号文章正文），生成一份能直接读的日报。Agent 读完文案，在日报末尾写几段观察。
 
 采集全部在后台进行：浏览器用无头模式启动，不弹窗口、不抢焦点，也不碰你正在用的 Chrome。
 
@@ -34,8 +34,9 @@ B站 滚动7日（11-03） ｜ 抖音 日榜（11-02） ｜ 小红书 日榜（1
 | B站 | [zeroroku](https://zeroroku.com/rank) 滚动 7 日 | 投稿列表 + 视频详情 | AI 字幕；没有字幕就转写音频 |
 | 抖音 | 飞瓜公开日榜 | 无头浏览器打开创作者主页 | 简介 + 口播转写 |
 | 小红书 | 千瓜公开日榜 | 无头浏览器搜索作者（比对头像、昵称、粉丝量确认身份）→ 主页 → 笔记详情 | 标题 + 正文；视频笔记再加转写 |
-| 快手 | 新榜快手涨粉日榜（需登录新榜免费账号；未登录时只有新快预览的近 7 日前 3 名） | 无头浏览器打开快手直播站主页 | 描述 + 口播转写 |
-| 视频号 | 友望指数热度日榜（视频号不公开粉丝数，没找到可核验的公开涨粉榜，这是最接近的替代） | 友望作品列表（需微信扫码登录友望） | 作品描述 |
+| 快手 | [磁力聚星](https://k.kuaishou.com)（快手官方达人营销平台）涨粉黑马榜，免登录，按涨粉指数（粉丝增长量、增长率、活跃粉丝占比综合）排序，不公开涨粉数，只含入驻聚星的达人 | 按快手号打开快手直播站主页（免登录）；快手号先查缓存，再用新快按 userId 查（需登录新榜免费账号，每天 10 次）；作者没设快手号时取不到作品 | 描述 + 口播转写 |
+| 视频号 | 友望指数热度日榜（视频号不公开粉丝数，没找到可核验的公开涨粉榜，这是最接近的替代） | [新视](https://xs.newrank.cn) 作者作品列表（需登录新榜免费账号；每位作者只给点赞前 10 条，每天约 20 位作者的额度） | 作品描述（新视不给视频地址，没有口播转写和热评） |
+| 公众号 | 新榜公众号日榜（新榜指数，免登录；公众号不公开粉丝数，同样是热度替代）。全站榜由各分类合并，去掉时事、政务、企业、民生 | 新榜账号文章列表（需登录新榜；该接口 2026-11 起返回 503）；不可用时用百度收录兜底，按 __biz 认本人，只找得到一部分 | 文章正文 |
 | YouTube | [viewstats](https://www.viewstats.com) 昨日涨订阅榜（只看创作者频道，不含儿童、音乐和影视预告频道） | 频道 RSS + yt-dlp | 原语言字幕；没有字幕就转写音频 |
 | X | [xpaiming](https://xpaiming.com) 昨日涨粉榜（跟踪约 700 个账号的快照差，默认取中文内容分组） | 无头浏览器打开主页时间线（需登录 x.com） | 推文全文；视频推文再转写 |
 
@@ -43,18 +44,18 @@ B站 滚动7日（11-03） ｜ 抖音 日榜（11-02） ｜ 小红书 日榜（1
 - **在榜情况**：和前一天的 `data.json` 比对，标出「新进」或「连续 N 天」。
 - **作品窗口与代表作**：只看榜期结束日前 14 天内发布的作品。能拿到逐日涨粉曲线的平台（B站、抖音、YouTube、X）会标出窗口内的涨粉峰值日，并优先选峰值日前后发布的作品作代表作（标〔峰值〕，表示时间上最接近，不代表就是它带来的涨粉），其余名额按点赞选。YouTube 的公开订阅数是取整后的，它的峰值其实是订阅数跳变的日子。
 - **热评**：B站、小红书、YouTube、X 的代表作附前 10 条热评。
-- **登录态**：每轮把日常 Chrome 的 Cookies 用 SQLite 快照复制到一个临时目录，用正版 Chrome 以无头模式启动。一个平台一个实例，跑完关闭，并删掉临时目录。
+- **登录态**：每轮把日常 Chrome 的 Cookies 用 SQLite 快照复制到一个临时目录，用正版 Chrome 以无头模式启动。一个平台一个实例，跑完关闭，并删掉临时目录。新榜、友望只能微信扫码登录，这两个站的 Cookie 改从 Agent 专用 Chrome 的 profile 读（`~/.agent-chrome/profile`，可用 `ZF_LOGIN_PROFILE` 改），有就替换日常 Chrome 里的。
 - **转写**：本地 [mlx-whisper](https://github.com/ml-explore/mlx-examples/tree/main/whisper) 加 whisper-large-v3-turbo，不上传任何音频，按作品语言识别。会过滤 whisper 在纯音乐上常编出的句子（如「字幕志愿者 ×××」「Thanks for watching」），这类视频显示「未转出有效语音」。超过 30 分钟的视频只转写前 30 分钟，文案末尾会注明。
 - **额外专精**：日报之外可以叠加自己关心的领域，每个专精是这个领域的分类涨粉榜加上你想长期盯的账号，用 `--focus` 选，见下文「额外专精」。同一位作者同一天在几处出现只采一次。
 - **精选库**：每天把代表作里「有分量的文案」筛出来，跨天去重累积到 `<out>/精选库.md`（另有 `精选库.jsonl`）。门槛：视频 ≥60 秒且口播 ≥300 字，图文 ≥150 字，推文 ≥140 字；去掉机构、企业、官媒账号和平台标记的敏感内容；每天每平台每个领域最多 4 条，按作者涨粉、〔峰值〕、爆款系数（作品点赞 ÷ 作者窗口内作品点赞中位数）排序。关注账号的代表作同样过门槛、标〔关注〕。当天新入选的列在日报的「今日精选」。平台没标出的不合适内容，把作品 ID 写进 `<out>/精选排除.txt` 再运行 `node scripts/curate.mjs --out <out>` 即可；改了阈值也是重跑这条命令全量重建。
-- **并行与资源**：两个平台同时跑，转写排队、同一时刻只跑一个，实际内存峰值约 2.5–3GB。七个平台冷启动约 20 分钟，加上两个领域约 35 分钟；作者连续上榜、文案有缓存时快得多。
+- **并行与资源**：两个平台同时跑，转写排队、同一时刻只跑一个，实际内存峰值约 2.5–3GB。全部平台冷启动约 20 分钟，加上两个领域约 35 分钟；作者连续上榜、文案有缓存时快得多。
 - **出错时**：某个平台或作者失败，就在日报里写明原因，继续跑其余部分。整轮有时间预算（默认 60 分钟），超出后不再开始新的作者或文案。
 - **作者身份**：确认过的身份缓存在 `<out>/cache/`，同一位作者再上榜时不用重新找。
 
 ## 环境要求
 
 - macOS，Apple Silicon（mlx-whisper 需要）
-- [Google Chrome](https://www.google.com/chrome/)，并在里面登录要跑的平台：B站、抖音、小红书、快手、x.com；快手榜单要登录 [新榜](https://www.newrank.cn)，视频号作品要登录 [友望](https://www.youwant.cn)（都是免费账号）
+- [Google Chrome](https://www.google.com/chrome/)，并在里面登录要跑的平台：B站、抖音、小红书、快手、x.com；视频号作品、快手作者的快手号查询和公众号文章列表要登录 [新榜](https://www.newrank.cn)（免费账号，只能微信扫码；Agent 可以把二维码发到电脑微信「文件传输助手」，用「识别图中二维码」完成）
 - Node.js ≥ 22（只用内置模块，不需要 `npm install`）
 - 装好 `mlx-whisper` 和 `yt-dlp` 的 Python，以及 ffmpeg：
 
@@ -96,7 +97,7 @@ node scripts/run.mjs --out ~/Documents/涨粉榜
 | 参数 | 默认 | 说明 |
 |---|---|---|
 | `--out` | （必填） | 输出目录 |
-| `--platforms` | 全部七个 | `bilibili,xhs,youtube,douyin,x,kuaishou,channels` 中任选 |
+| `--platforms` | 全部八个 | `bilibili,xhs,youtube,douyin,x,kuaishou,channels,wechat` 中任选 |
 | `--top` | `10` | 每个榜取前几名 |
 | `--copy` | `2` | 每位作者取几条代表作文案 |
 | `--window` | `14` | 作品窗口天数 |
@@ -138,8 +139,8 @@ node scripts/run.mjs --out ~/Documents/涨粉榜
   "top": 5 }
 ```
 
-- `boards`：这个领域的分类涨粉榜，写成 `平台:分类`。分类名见各平台模块的 `CATEGORIES`，例如抖音（飞瓜）：亲子、教育校园、母婴、科技；小红书（千瓜）：教育、母婴育儿、科技数码；B站：科技；YouTube：Science & Technology；视频号（友望）：教育、科技、互联网。
-- `accounts`：想长期盯的账号，给主页链接即可。支持抖音 `douyin.com/user/…` 或 `v.douyin.com` 短链、小红书 `xiaohongshu.com/user/profile/…` 或 `xhslink.com` 短链、B站 `space.bilibili.com/…` 或 `b23.tv` 短链；不支持的会在报告里写明。
+- `boards`：这个领域的分类涨粉榜，写成 `平台:分类`。分类名见各平台模块的 `CATEGORIES`，例如抖音（飞瓜）：亲子、教育校园、母婴、科技；小红书（千瓜）：教育、母婴育儿、科技数码；B站：科技；YouTube：Science & Technology；快手（磁力聚星）：教育、母婴、科技；视频号（友望）：教育、科技、互联网；公众号（新榜）：教育、科技、创业、互联网（即新榜「创业」）、母婴育儿（按简介关键词筛）。
+- `accounts`：想长期盯的账号，给主页链接即可。支持抖音 `douyin.com/user/…` 或 `v.douyin.com` 短链、小红书 `xiaohongshu.com/user/profile/…` 或 `xhslink.com` 短链、B站 `space.bilibili.com/…` 或 `b23.tv` 短链；公众号给任意一篇文章链接 `mp.weixin.qq.com/s?__biz=…` 或新榜详情页 `newrank.cn/new/?account=微信号`；不支持的会在报告里写明。
 - 仓库自带两个预设：`focus/教育母婴.json`、`focus/AI科技.json`，只有分类榜。想加账号或改分类，把它复制到 `<out>/focus/` 再改；同名时优先用 `<out>/focus/` 里的，你的私人关注列表不会混进仓库。
 
 ```bash
@@ -154,7 +155,9 @@ node scripts/run.mjs --out ~/Documents/竞对监控 --no-site --focus 采集清�
 ## 范围与限制
 
 - 每天一轮，每位作者只看主页第一页；作品多的作者只取窗口内最近一部分，报告会注明。专精里的关注账号同样如此。
-- 视频号榜单是友望指数（综合互动数据），不是涨粉榜，报告里写明了。
+- 视频号榜单是友望指数（综合互动数据），不是涨粉榜，报告里写明了；作品来自新视免费额度，每位作者最多 10 条，超额的作者当天不采。
+- 快手榜单是聚星涨粉指数，不是单日真实涨粉数；没设快手号、新快当天查询次数又用完的作者取不到作品。
+- 公众号榜单是新榜指数（阅读、在看等综合），不是涨粉榜；阅读、在看只有新榜文章接口可用时才有，百度兜底时没有互动数据。
 - X 的榜单只覆盖 xpaiming 跟踪的账号，不是全站榜；日增长是约 6 小时一次的快照差。
 - 抖音、快手网页端拿不到别人作品的精确播放数；小红书、YouTube 的部分数字是页面上的取整值。
 - 几个数据源用的是网页自己调用的接口，平台改版时可能失效；失效的平台会在日报里写明原因。

@@ -1,14 +1,20 @@
-// 视频号：平台不公开粉丝数，没有哪家能给真实的涨粉榜。榜单用友望「行业排行榜·日榜」（友望指数，免登录 HTML），
-// 作者 ID 是友望的 bloggerId/key。作品列表走友望 API，要在日常 Chrome 登录 youwant.cn。文案 = 友望给的作品描述。
-// 视频号自己的网页版只在微信客户端里通过 JSBridge 取数，浏览器里拿不到，所以不走原站。
+// 视频号：平台不公开粉丝数，没有哪家能给真实的涨粉榜。榜单用友望「行业排行榜·日榜」（友望指数，免登录 HTML），作者 ID 是友望的 bloggerId/key。
+// 作品走新视（xs.newrank.cn，新榜旗下）的接口，用新榜免费账号的登录态（Cookie 里的 token，和快手、公众号模块共用，见 lib/browser.mjs 的 LOGIN_PROFILE）：
+//   认人：account/completeWord 按昵称联想（不限次），取同名、行业标签一致的那个，uid 缓存在 <out>/cache/channels_user.json；
+//   作品：account/accountDetailVideoList 按窗口起止日期、按点赞取前 10 条；它的免费额度用完（4014）依次换 account/getAccountWorkVideo、
+//   video/search（按昵称搜作品），这两个只能取近 30 天点赞前 10 条。三个接口免费账号每天各 10、10、3 次，一天最多约 23 位作者；
+//   同一期榜重跑读 <out>/cache/channels_works.json，不重复扣次数。
+// 文案 = 作品描述。新视、友望都不给视频地址，视频号原视频又是加密的，所以没有口播转写；新视免费账号也取不到热评。
+// 没走的路：友望作品接口要先过「用户信息认证」（公司名 + 营业执照），否则一律 403；视频号网页版和 finder-preview 的主页接口只在微信客户端里放行；
+// 新视的账号搜索、视频搜索每天只有 3–5 次，不够认人；友望「成长榜」和新视「暴涨视频号」排的是点赞增量，也不是涨粉。
+import fs from 'node:fs';
+import path from 'node:path';
 
 export const label = '视频号';
 
 const YW = 'https://www.youwant.cn';
-const API = 'https://api.youwant.cn';
 const DAY = 86_400_000;
 const CST = 8 * 3_600_000;
-const LOGIN_HINT = '日常 Chrome 登录 youwant.cn 后重跑';
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const cstISO = (ms) => new Date(ms + CST).toISOString().replace(/\.\d+Z$/, '+08:00');
@@ -89,92 +95,145 @@ export async function board(ctx, { category } = {}) {
   };
 }
 
-// ---------- 友望 API（登录态） ----------
+// ---------- 新视（新榜登录态） ----------
+
+const XS = 'https://gw.newrank.cn/api/xs/nr/xinshi';
+const XS_TOKEN = '8aa6367ad40f429d944aca8136ab2ee5'; // 新视前端写死的 N-Token；登录态在 Cookie 的 token 里
+const LOGIN_HINT = '新榜登录态读 ~/.agent-chrome/profile，过期后用电脑微信「文件传输助手」识别登录二维码重新登录，见 README';
 
 let cookie; // 一轮只取一次；没登录就记下原因，后面的作者直接报同样的错
 let loginError = null;
+const spent = new Set(); // 今天免费额度已用完的作品接口
+let detailSort = 'likeCount'; // 免费账号不让按点赞排（4003）就改按发布时间
 
-async function api(ctx, path, params) {
+async function xs(ctx, api, body) {
   if (loginError) throw new Error(loginError);
   if (cookie === undefined) {
-    cookie = await (await ctx.browser()).cookieHeader('api.youwant.cn');
-    if (!cookie) loginError = `友望未登录，取不到作品列表（${LOGIN_HINT}）`;
+    cookie = await (await ctx.browser()).cookieHeader('gw.newrank.cn');
+    if (!/(^|; )token=/.test(cookie)) loginError = `新榜未登录，取不到视频号作品（${LOGIN_HINT}）`;
   }
   if (loginError) throw new Error(loginError);
-  await sleep(500);
-  const j = await ctx.http.json(`${API}${path}?${new URLSearchParams(params)}`, {
-    headers: { Cookie: cookie, Origin: YW, Referer: `${YW}/home/` },
+  await sleep(1000);
+  const j = await ctx.http.json(`${XS}/${api}`, {
+    method: 'POST',
+    headers: { Cookie: cookie, 'N-Token': XS_TOKEN, 'Content-Type': 'application/json', Origin: 'https://xs.newrank.cn', Referer: 'https://xs.newrank.cn/' },
+    body: JSON.stringify(body),
   });
-  if (j.Code === 401) {
-    loginError = `友望登录已失效，取不到作品列表（${LOGIN_HINT}）`;
+  if (j.code === 4002) {
+    loginError = `新榜登录已失效，取不到视频号作品（${LOGIN_HINT}）`;
     throw new Error(loginError);
   }
   return j;
 }
 
-// 时长：数字（秒）或 'mm:ss' / 'hh:mm:ss'；认不出给 null
-function seconds(v) {
-  if (typeof v === 'number') return v || null;
-  const m = String(v ?? '').trim().match(/^(?:(\d+):)?(\d+):(\d{2})$/);
-  return m ? (+(m[1] ?? 0) * 60 + +m[2]) * 60 + +m[3] : null;
+// 友望 bloggerId → 新视 uid
+async function uidOf(ctx, entry) {
+  const file = path.join(ctx.opts.out, 'cache', 'channels_user.json');
+  const cache = fs.existsSync(file) ? JSON.parse(fs.readFileSync(file, 'utf8')) : {};
+  if (cache[entry.ref.id]) return cache[entry.ref.id];
+  const j = await xs(ctx, 'account/completeWord', { keyword: entry.name });
+  const same = (j.data?.list ?? []).filter((a) => a.nickname === entry.name);
+  const hit = same.find((a) => a.authProfession === entry.ref.tag) ?? same[0];
+  if (!hit) throw new Error(`新视里没找到同名账号「${entry.name}」`);
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  fs.writeFileSync(file, JSON.stringify({ ...cache, [entry.ref.id]: hit.uid }, null, 1));
+  return hit.uid;
 }
 
-// 友望的时间有的是秒级时间戳，有的是 'YYYY-MM-DD HH:mm(:ss)' 北京时间
-function toMs(v) {
-  if (typeof v === 'number') return v < 1e12 ? v * 1000 : v;
-  const m = String(v ?? '').match(/^(\d{4})-(\d{2})-(\d{2})[ T](\d{2}):(\d{2})(?::(\d{2}))?/);
-  return m ? Date.parse(`${m[1]}-${m[2]}-${m[3]}T${m[4]}:${m[5]}:${m[6] ?? '00'}+08:00`) : null;
+// 作品列表：免费账号每次最多 10 条。额度用完（4014）换下一个接口，三个都用完就报错
+const ZERO = { fixedRange: '', customizeRange: '' };
+async function videoList(ctx, entry, uid, from, to) {
+  while (!spent.has('detail')) {
+    const j = await xs(ctx, 'account/accountDetailVideoList', { day: '', startTime: from, endTime: to, uid, keyword: '', sort: detailSort, start: 1, size: 10 });
+    if (j.code === 2000) return { list: j.data?.list ?? [], count: j.data?.count ?? null, sort: detailSort };
+    if (j.code === 4003 && detailSort === 'likeCount') { detailSort = 'publishTime'; continue; }
+    if (j.code !== 4014) throw new Error(`新视作品接口返回 ${j.code} ${j.msg ?? ''}`.trim());
+    spent.add('detail');
+  }
+  if (!spent.has('work')) {
+    const j = await xs(ctx, 'account/getAccountWorkVideo', { start: 1, size: 10, sort: 'likeCount', uid, interval: '30d' });
+    if (j.code === 2000) return { list: j.data?.list ?? [], count: null, recent30: true };
+    if (j.code !== 4014) throw new Error(`新视作品接口返回 ${j.code} ${j.msg ?? ''}`.trim());
+    spent.add('work');
+  }
+  if (!spent.has('search')) {
+    const j = await xs(ctx, 'video/search', {
+      input: { keyword: entry.name, type: ['nickname'] }, videoTypeV1: '', time: '30d', startTime: '', endTime: '', province: '', city: '',
+      duration: ZERO, style: '', topic: '', req: { must: [], mustNot: [], should: [], uid: [], source: '1' }, size: 20, start: 1, sort: 'likeCount',
+      likeCount: ZERO, commentCount: ZERO, forwardCount: ZERO, authorProvince: '', authorCity: '', authorAuth: '', authorGender: '', type: [],
+    });
+    if (j.code === 2000) return { list: (j.data?.list ?? []).filter((v) => v.uid === uid), count: null, recent30: true };
+    if (j.code !== 4014) throw new Error(`新视作品接口返回 ${j.code} ${j.msg ?? ''}`.trim());
+    spent.add('search');
+  }
+  throw new Error('新视免费账号今天的作品额度已用完（三个接口每天共约 23 位作者），明天再跑');
 }
+
+// 同一期榜重跑时不重复扣次数：按榜期缓存各作者的作品列表，换了榜期就清空
+function worksCache(ctx, date) {
+  const file = path.join(ctx.opts.out, 'cache', 'channels_works.json');
+  let c = {};
+  try { c = JSON.parse(fs.readFileSync(file, 'utf8')); } catch {}
+  if (c.date !== date) c = { date, lists: {} };
+  return {
+    get: (key) => c.lists[key],
+    set: (key, v) => {
+      c.lists[key] = v;
+      fs.mkdirSync(path.dirname(file), { recursive: true });
+      fs.writeFileSync(file, JSON.stringify(c));
+    },
+  };
+}
+
+// 新视的发布时间是 'YYYY-MM-DD HH:mm:ss' 北京时间
+const toMs = (v) => Date.parse(`${String(v).replace(' ', 'T')}+08:00`);
 
 export async function works(ctx, entry, board) {
-  const { id, key } = entry.ref;
   const end = Date.parse(`${board.date}T23:59:59+08:00`);
   const start = end + 1000 - (ctx.opts.window + 1) * DAY;
-  // 作者作品列表（友望详情页「作品」tab 的接口）：按发布时间倒序，第一页 30 条
-  const j = await api(ctx, '/v1/blogger/getVideoList', {
-    bloggerId: id, key, begin: Math.floor(start / 1000), end: Math.floor(end / 1000),
-    actType: -1, productState: -1, newVideoType: -1, collectionState: -1, sortType: 3, pageIndex: 1, pageSize: 30,
-  });
-  if (j.Code !== 200 && !(j.Code === 402 && j.Data)) throw new Error(`友望作品接口返回 Code=${j.Code} ${j.Msg ?? ''}`.trim());
-  const items = j.Data?.ItemList ?? [];
-  const total = j.Data?.TotalCount ?? items.length;
-  const list = items.map((v) => ({ v, ms: toMs(v.PubTime ?? v.PublishTime ?? v.PubTimeDesc) }));
-  if (items.length && !list.some((x) => x.ms)) throw new Error(`友望作品列表里认不出发布时间（字段：${Object.keys(items[0]).join(',')}）`);
-
-  const inWindow = list.filter((x) => x.ms >= start && x.ms <= end);
-  ctx.log(`${entry.name}：友望作品列表 ${items.length}/${total} 条，窗口内 ${inWindow.length} 条`);
+  const from = cstISO(start).slice(0, 10);
+  const uid = await uidOf(ctx, entry);
+  const cache = worksCache(ctx, board.date);
+  const key = `${uid}:${from}`;
+  let got = cache.get(key);
+  if (!got) {
+    got = await videoList(ctx, entry, uid, from, board.date);
+    cache.set(key, got);
+  }
+  const inWindow = got.list.map((v) => ({ v, ms: toMs(v.publishTime) })).filter((x) => x.ms >= start && x.ms <= end);
+  const by = got.sort === 'publishTime' ? '最新' : '点赞前';
+  ctx.log(`${entry.name}：新视${got.recent30 ? '近 30 天' : '窗口内'}${by} ${got.list.length} 条${got.count != null ? `（共 ${got.count} 条）` : ''}，窗口内 ${inWindow.length} 条`);
   return {
-    // 认证看榜单上的角标：蓝 = 企业 / 机构，黄 = 个人认证，没有角标算个人；灰色和指定账号（没走榜单）认不出
+    // 认证看榜单上的角标：蓝 = 企业 / 机构，黄 = 个人认证，没有角标算个人；灰色认不出
     creator: {
-      id: `youwant:${id}`, name: entry.name, url: `${YW}/home/#/blogger/detail/${id}/${key}`, followers: null,
+      id: `youwant:${entry.ref.id}`, name: entry.name, url: `${YW}/home/#/blogger/detail/${entry.ref.id}/${entry.ref.key}`, followers: null,
       org: { blue: true, yellow: false, none: false }[entry.ref.auth] ?? null,
     },
     works: inWindow.map(({ v, ms }) => {
-      const dateCode = v.DateCode ?? v.VideoDateCode;
-      const desc = unescape(String(v.Description ?? '')).trim();
+      const desc = String(v.description ?? '').trim();
       return {
-        id: String(v.VideoId),
-        url: `${YW}/home/#/videoAnalysis/detail/${v.VideoId}/${v.VideoIdKey}/${dateCode}`,
-        title: (v.Title || desc.split('\n')[0]).slice(0, 60),
-        // 友望前端：MediaType 4 是视频（只有它显示时长 DurationDesc），其余是图文动态；以下两项未登录实测
-        type: v.MediaType == null || v.MediaType === 4 ? 'video' : 'note',
+        id: String(v.videoId),
+        // 视频号作品没有能在浏览器里打开的公开地址（finder-preview 只认分享短链），链到新视的作者页
+        url: `https://xs.newrank.cn/d/videoAccount/${uid}?videoId=${v.videoId}`,
+        title: desc.split('\n')[0].slice(0, 60),
+        type: 'video',
         published_at: cstISO(ms),
-        duration: v.MediaType === 4 || v.MediaType == null ? seconds(v.Duration ?? v.DurationDesc) : null,
-        // 视频号的「推荐」即点赞，「喜欢」记作收藏
-        metrics: {
-          plays: null,
-          likes: num(v.LikeCount ?? v.LikeCountDesc), comments: num(v.CommentCount ?? v.CommentCountDesc),
-          collects: num(v.FavCount ?? v.FavCountDesc), shares: num(v.ForwardCount ?? v.ForwardCountDesc),
-        },
+        duration: v.videoDuration != null ? +v.videoDuration : null, // 只有 video/search 给时长；单条详情 video/detail 每天也只有 10 次，不花在这上面
+        // 和友望一致：likeCount（推荐数）记作点赞，favCount（喜欢数）记作收藏
+        metrics: { plays: null, likes: num(v.likeCount), comments: num(v.commentCount), collects: num(v.favCount), shares: num(v.forwardCount) },
         desc,
         media: null,
       };
     }),
-    note: total > items.length && inWindow.length === list.length ? `友望作品列表只取了第一页 ${items.length} 条（共 ${total} 条）` : '',
+    note: [
+      got.count > got.list.length ? `新视免费账号只给窗口内${by} ${got.list.length} 条（共 ${got.count} 条）` : '',
+      got.recent30 ? '新视按近 30 天点赞前 10 条取，窗口内的可能不全' : '',
+    ].filter(Boolean).join('；'),
   };
 }
 
+// 文案 = 作品描述
 export async function copy(ctx, work) {
-  if (!work.desc) throw new Error('友望没有给这条作品的描述');
-  return { source: 'text', text: work.desc };
+  if (!work.desc) throw new Error('新视没有给这条作品的描述');
+  return { source: 'text', text: work.desc, comments: [] };
 }

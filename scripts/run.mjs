@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 // 涨粉榜日报：榜单 → 作者 → 榜期附近作品 → 代表作文案 → report.md / data.json
-// node scripts/run.mjs --out <dir> [--platforms bilibili,xhs,youtube,douyin,x,kuaishou,channels] [--concurrency 2]
+// node scripts/run.mjs --out <dir> [--platforms bilibili,xhs,youtube,douyin,x,kuaishou,channels,wechat] [--concurrency 2]
 //                      [--focus 教育母婴,AI科技,/path/采集清单.json] [--focus-top 5] [--no-site]
 //                      [--top 10] [--copy 2] [--window 14] [--budget-min 60] [--chrome-profile <Chrome 用户数据目录>] [--python <解释器>]
 // 平台按列表顺序进 --concurrency 个并发槽；默认顺序把纯 HTTP 的平台和浏览器重的平台交错开。转写全局排队，一次一个。
@@ -21,7 +21,7 @@ import { curate, DEFAULTS as GATE, wordCount } from './curate.mjs';
 const { values: a } = parseArgs({
   options: {
     out: { type: 'string' },
-    platforms: { type: 'string', default: 'bilibili,xhs,youtube,douyin,x,kuaishou,channels' },
+    platforms: { type: 'string', default: 'bilibili,xhs,youtube,douyin,x,kuaishou,channels,wechat' },
     concurrency: { type: 'string', default: '2' },
     focus: { type: 'string' },
     'focus-top': { type: 'string', default: '5' },
@@ -35,7 +35,7 @@ const { values: a } = parseArgs({
   },
 });
 if (!a.out || (a['no-site'] && !a.focus)) {
-  console.error('用法：node scripts/run.mjs --out <目录> [--platforms bilibili,xhs,youtube,douyin,x,kuaishou,channels] [--concurrency 2] [--focus 教育母婴,AI科技] [--focus-top 5] [--no-site] [--top 10] [--copy 2] [--window 14] [--budget-min 60]');
+  console.error('用法：node scripts/run.mjs --out <目录> [--platforms bilibili,xhs,youtube,douyin,x,kuaishou,channels,wechat] [--concurrency 2] [--focus 教育母婴,AI科技] [--focus-top 5] [--no-site] [--top 10] [--copy 2] [--window 14] [--budget-min 60]');
   process.exit(2);
 }
 const opts = {

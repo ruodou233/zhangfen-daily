@@ -2,6 +2,7 @@
 // → 浏览器打开创作者主页读作品列表（aweme/post 接口）→ 文案 = 简介 + 视频转写。
 import fs from 'node:fs';
 import path from 'node:path';
+import { cooldown, cooldownNote, trip } from '../lib/cooldown.mjs';
 
 export const label = '抖音';
 
@@ -130,7 +131,7 @@ async function searchUser(ctx, fg, entry) {
       // 被拦下了：分清是验证码还是别的
       const captcha = /verify/.test(nil) || await page.eval(`[...document.querySelectorAll('[id*=captcha],[class*=captcha],iframe')]
         .some((e) => !/nocaptcha/.test(e.id + (e.src || '')) && /captcha|verify/i.test(e.id + e.className + (e.src || '')))`).catch(() => false);
-      if (captcha) throw new Error('抖音搜索弹了验证码（搜索风控），在日常 Chrome 里打开抖音搜一次、过掉验证后重跑');
+      if (captcha) { trip('douyin', 6, '搜索弹了验证码'); throw new Error('抖音搜索弹了验证码（搜索风控），6 小时内不再访问抖音；急用就在日常 Chrome 里打开抖音搜一次、过掉验证后删掉 ~/.agent-chrome/cooldown/douyin.json 重跑'); }
       if (!res) throw new Error(`抖音搜索“${q}”20 秒没有响应`);
       throw new Error(`抖音搜索被拦截（${body ? `status_code=${body.status_code} ${body.status_msg ?? ''}`.trim() : '接口返回空响应'}），多半是搜索风控，隔几小时再跑`);
     } finally {
@@ -141,6 +142,8 @@ async function searchUser(ctx, fg, entry) {
 }
 
 export async function works(ctx, entry, board) {
+  const cd = cooldown('douyin');
+  if (cd) throw new Error(`抖音风控熔断中（${cooldownNote(cd)}）`);
   // 关注账号（专精里的 accounts）：entry.ref.secUid 来自主页链接，不走飞瓜
   if (entry.ref?.secUid) return userWorks(ctx, entry, board);
   const fg = await feiguaProfile(ctx, entry.ref.detail);

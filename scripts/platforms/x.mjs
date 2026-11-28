@@ -5,6 +5,7 @@
 // 默认只排 xpaiming 中文收录账号（它的国家榜按内容语言分组）；环境变量 ZF_X_COUNTRY=global 排全部收录账号，或 us|jp|kr|es|br|ir|vn 换别的语言组。
 import fs from 'node:fs';
 import path from 'node:path';
+import { cooldown, cooldownNote, trip } from '../lib/cooldown.mjs';
 
 export const label = 'X';
 
@@ -74,7 +75,14 @@ async function peakDay(ctx, handle, board) {
 // ---------- 作品 ----------
 
 let blocked = null; // 碰到限流后本轮不再访问 X
-let lastSeen = 0; // 上一个主页读完的时刻，下一个距它留 2–4 秒
+let lastSeen = 0; // 上一个页面读完的时刻，下一个距它留 45–75 秒（用户主号，X 2026-11 起封只读自动化的号，被封节奏约 15 分钟 15 次）
+const pace = () => sleep(lastSeen + 45_000 + Math.random() * 30_000 - Date.now());
+function guard() {
+  if (blocked) throw new Error(`X 本轮已停止访问（${blocked}）`);
+  const cd = cooldown('x');
+  if (cd) { blocked = cooldownNote(cd); throw new Error(`X 风控熔断中（${blocked}）`); }
+}
+const limitedNow = (ctx) => { blocked = 'X 接口返回限流'; trip('x', 1, blocked); ctx.log(`${blocked}，1 小时内不再访问 X`); return new Error(`${blocked}，稍后再跑`); };
 
 // 时间线里的推文：普通条目在 content.itemContent，自己串推的对话模块在 content.items[].item.itemContent，置顶在 TimelinePinEntry
 function tweetsOf(body) {
@@ -139,12 +147,12 @@ function remember(ctx, handle, id, name) {
 }
 
 export async function works(ctx, entry, board) {
-  if (blocked) throw new Error(`X 本轮已停止访问（${blocked}）`);
+  guard();
   const { handle } = entry.ref;
   const session = await ctx.browser();
   if (!(await session.cookieHeader('x.com')).includes('auth_token=')) throw new Error('X 看别人的时间线要登录，日常 Chrome 里 x.com 没登录（登录后重跑）');
 
-  await sleep(lastSeen + 2000 + Math.random() * 2000 - Date.now());
+  await pace();
   const end = Date.parse(`${board.date}T23:59:59.999Z`);
   const start = Date.parse(`${board.date}T00:00:00Z`) - ctx.opts.window * DAY;
   const page = await session.open(`https://x.com/${handle}`, { capture: [GQL], waitMs: 0 });
@@ -153,7 +161,7 @@ export async function works(ctx, entry, board) {
   let used = 0;
   try {
     const limited = () => page.responses.find(rateLimited);
-    const stop = () => { blocked = 'X 接口返回限流'; ctx.log(`${blocked}，停止本轮后续访问`); return new Error(`${blocked}，稍后再跑`); };
+    const stop = () => limitedNow(ctx);
 
     const ures = await page.waitFor(() => page.responses.find((r) => USER.test(r.url)), 20_000).catch(() => null);
     if (limited()) throw stop();
@@ -223,8 +231,8 @@ export async function works(ctx, entry, board) {
 
 // 推文详情页按「相关度」给出的第一屏回复（约 15 条），去掉作者自己的，按点赞取前 10
 async function hotReplies(ctx, work) {
-  if (blocked) throw new Error(blocked);
-  await sleep(lastSeen + 2000 + Math.random() * 2000 - Date.now());
+  guard();
+  await pace();
   const page = await (await ctx.browser()).open(work.url, { capture: [DETAIL], waitMs: 0 });
   let res;
   try {
@@ -234,7 +242,7 @@ async function hotReplies(ctx, work) {
     await page.close();
   }
   if (!res) throw new Error('详情页 20 秒没返回回复');
-  if (rateLimited(res)) { blocked = 'X 接口返回限流'; throw new Error(blocked); }
+  if (rateLimited(res)) throw limitedNow(ctx);
   const author = work.url.split('/')[3].toLowerCase();
   const replies = [];
   for (const ins of res.body?.data?.threaded_conversation_with_injections_v2?.instructions ?? []) {

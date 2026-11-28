@@ -3,6 +3,7 @@
 // 文案 = 标题 + 正文，视频笔记再加转写；热评取详情页自己加载的第一页评论。确认过的身份缓存在 <out>/cache/xhs_user.json，再上榜直接开主页复核。
 import fs from 'node:fs';
 import path from 'node:path';
+import { cooldown, cooldownNote, trip } from '../lib/cooldown.mjs';
 
 export const label = '小红书';
 
@@ -12,7 +13,7 @@ const DAY = 86_400_000;
 const CST = 8 * 3_600_000;
 const SEARCH_API = /\/api\/sns\/web\/v\d\/search\/(onebox|usersearch|notes)/;
 const COMMENT_API = /\/api\/sns\/web\/v\d\/comment\/page/;
-const RISK = /IP存在风险|安全验证|访问频繁|账号异常|安全限制|captcha/i;
+const RISK = /IP存在风险|安全验证|访问频繁|账号异常|安全限制|captcha|404\/sec_|website-login\/error/i;
 
 // 千瓜榜单分类（URL 最后一段）；默认 0 = 全部。--board xhs:教育 之类按名字取
 export const CATEGORIES = { 全部: 0, 教育: 78, 母婴育儿: 93, 情感两性: 89, 生活经验: 106, 医疗养生: 85, 科技数码: 96 };
@@ -85,7 +86,8 @@ export async function board(ctx, { category } = {}) {
 // ---------- 浏览器 ----------
 
 let blocked = null; // 一旦碰到验证码 / 风险提示，本轮不再访问小红书
-let lastSeen = 0; // 上一个页面就绪的时刻；下一个页面距它留 1–3 秒，中间已经过去的时间（如转写）照算
+let lastSeen = 0; // 上一个页面就绪的时刻；下一个页面距它留 8–20 秒（和代理一致），中间已经过去的时间（如转写）照算
+
 
 // 风控页 / 404 页识别。只看路径、404 页的 error_msg 和正文开头，不看标题和查询串（搜索词本身可能撞上关键词）
 const PROBE_JS = `(()=>{const q=new URLSearchParams(location.search);
@@ -96,7 +98,9 @@ const PROBE_JS = `(()=>{const q=new URLSearchParams(location.search);
 // 返回 { page, value | gone }，page 由调用方关闭；超时则两者都没有。
 async function visit(ctx, url, ready, capture = []) {
   if (blocked) throw new Error(`小红书本轮已停止访问（${blocked}）`);
-  await sleep(lastSeen + 1000 + Math.random() * 2000 - Date.now());
+  const cd = cooldown('xhs');
+  if (cd) { blocked = cooldownNote(cd); throw new Error(`小红书风控熔断中（${blocked}）`); }
+  await sleep(lastSeen + 8000 + Math.random() * 12000 - Date.now());
   const page = await (await ctx.browser()).open('about:blank', { capture, waitMs: 0 });
   let got;
   try {
@@ -117,7 +121,8 @@ async function visit(ctx, url, ready, capture = []) {
   if (got.risk) {
     await page.close();
     blocked = `出现「${got.risk}」`;
-    ctx.log(`小红书触发风控：${blocked}，停止本轮后续访问`);
+    trip('xhs', 24, blocked);
+    ctx.log(`小红书触发风控：${blocked}，24 小时内不再访问`);
     throw new Error(`小红书触发风控（${blocked}），停止访问`);
   }
   return { page, ...got };

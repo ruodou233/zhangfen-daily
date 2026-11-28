@@ -6,6 +6,7 @@
 // → 代表作再开 www.kuaishou.com 作品页补描述和精确发布时间 → 文案 = 描述 + 视频转写。
 import fs from 'node:fs';
 import path from 'node:path';
+import { cooldown, cooldownNote, trip } from '../lib/cooldown.mjs';
 
 export const label = '快手';
 
@@ -72,7 +73,9 @@ async function profile(ctx, id) {
   const got = (re) => page.responses.find((r) => re.test(r.url))?.body?.data;
   try {
     await page.waitFor(() => got(USER) && got(PUBLIC), 20_000).catch(() => null);
-    return { user: got(USER)?.userInfo, feed: got(PUBLIC), captcha: got(USER)?.result === 400002 };
+    const captcha = got(USER)?.result === 400002;
+    if (captcha) trip('kuaishou', 2, `${id} 的主页弹了验证码`);
+    return { user: got(USER)?.userInfo, feed: got(PUBLIC), captcha };
   } finally {
     await page.close();
   }
@@ -186,6 +189,8 @@ async function detail(ctx, id) {
 }
 
 export async function works(ctx, entry, board) {
+  const cd = cooldown('kuaishou');
+  if (cd) throw new Error(`快手风控熔断中（${cooldownNote(cd)}）`);
   const { id, user, feed: data } = await resolve(ctx, entry);
   const url = `${LIVE}/profile/${id}`;
   if (!data) throw new Error('快手直播站主页 20 秒内没返回作品列表');

@@ -30,7 +30,11 @@ const streak = (e, shown) => (!shown ? '' : e.streak > 1 ? `<br>连续 ${e.strea
 
 function boardLine(p) {
   const board = p.board ? ` ${p.board.period}（${p.board.date}）` : '';
-  return `${p.label}${board}${p.status === 'ok' ? '' : `：${short(p.error, 40)}`}`;
+  if (p.status !== 'ok') return `${p.label}${board}：${short(p.error, 40)}`;
+  // 榜单拿到了、但整榜条目的作者信息全没采到（如登录态失效），单看 status 仍是 ok，横幅会显示成正常
+  const n = p.entries?.length ?? 0;
+  const dead = n > 0 && p.entries.every((e) => !e.creator);
+  return `${p.label}${board}${dead ? '：榜单拿到了，条目全没采到（见下）' : ''}`;
 }
 
 // 专精里的小节用「平台 · 分类」作标题，全站榜照旧只写平台

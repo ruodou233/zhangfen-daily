@@ -5,6 +5,8 @@
 // 默认只排 xpaiming 中文收录账号（它的国家榜按内容语言分组）；环境变量 ZF_X_COUNTRY=global 排全部收录账号，或 us|jp|kr|es|br|ir|vn 换别的语言组。
 import fs from 'node:fs';
 import path from 'node:path';
+import { problem, checkSource, recordResult } from '../lib/source.mjs';
+import { checkResponse, readUser, rateLimited } from '../lib/x-result.mjs';
 import { cooldown, cooldownNote, trip } from '../lib/cooldown.mjs';
 
 export const label = 'X';
@@ -82,13 +84,21 @@ function guard() {
   const cd = cooldown('x');
   if (cd) { blocked = cooldownNote(cd); throw new Error(`X 风控熔断中（${blocked}）`); }
 }
-const limitedNow = (ctx) => { blocked = 'X 接口返回限流'; trip('x', 1, blocked); ctx.log(`${blocked}，1 小时内不再访问 X`); return new Error(`${blocked}，稍后再跑`); };
+function limitedNow(ctx, res, stage = 'works') {
+  const remaining = res.reset_at - Date.now();
+  blocked = 'X 返回限流，' + (remaining > 0 ? '重置时间 ' + new Date(res.reset_at).toISOString() : '恢复时间待核');
+  // 缺少时间时沿用原来的一小时保护期，不在本轮重试。
+  trip('x', remaining > 0 ? remaining / 3600000 : 1, blocked);
+  ctx.log(blocked);
+  return problem(stage, blocked, 'rate', true);
+}
 
 // 时间线里的推文：普通条目在 content.itemContent，自己串推的对话模块在 content.items[].item.itemContent，置顶在 TimelinePinEntry
 function tweetsOf(body) {
   const tl = body?.data?.user?.result?.timeline?.timeline ?? body?.data?.user?.result?.timeline_v2?.timeline;
+  if (!Array.isArray(tl?.instructions)) throw problem('works', 'X 时间线结构无法识别', 'works:shape');
   const out = [];
-  for (const ins of tl?.instructions ?? []) {
+  for (const ins of tl.instructions) {
     for (const e of ins.entries ?? (ins.entry ? [ins.entry] : [])) {
       for (const it of e.content?.items?.map((i) => i.item) ?? [e.content]) {
         const r = it?.itemContent?.tweet_results?.result;
@@ -98,10 +108,6 @@ function tweetsOf(body) {
     }
   }
   return out;
-}
-
-function rateLimited(res) {
-  return res.status === 429 || res.body?.errors?.some?.((e) => e.code === 88);
 }
 
 // t.co 短链还原，媒体占位短链去掉；legacy 文本里 & < > 是转义过的
@@ -146,11 +152,41 @@ function remember(ctx, handle, id, name) {
   return old && old.id !== id ? `@${handle} 换了账号（以前 id=${old.id}，现在 id=${id}）` : '';
 }
 
+// 从当日已入选作者中先核对最近取到公开作品的两位。不加请求，不改输出排名。
+export function collectionOrder(ctx, pending) {
+  const recent = new Set();
+  for (let i = 1; i <= 7 && recent.size < 2; i++) {
+    const date = new Date(Date.parse(ctx.day) - i * DAY).toISOString().slice(0, 10);
+    try {
+      const data = JSON.parse(fs.readFileSync(path.join(ctx.opts.out, date, 'data.json'), 'utf8'));
+      const previous = data.platforms.find((p) => p.name === 'x' && !p.focus)?.entries ?? [];
+      for (const row of pending) {
+        if (recent.size >= 2) break;
+        if (previous.some((e) => e.ref?.handle === row.entry.ref.handle && e.creator?.id && e.works?.length)) recent.add(row);
+      }
+    } catch { /* 该日没有可用记录 */ }
+  }
+  return [...recent, ...pending.filter((e) => !recent.has(e))];
+}
+
 export async function works(ctx, entry, board) {
+  const state = ctx.state ??= {};
+  checkSource(state);
+  try {
+    const result = await collect(ctx, entry, board);
+    recordResult(state, entry.ref.handle);
+    return result;
+  } catch (e) {
+    recordResult(state, entry.ref.handle, e);
+    throw e;
+  }
+}
+
+async function collect(ctx, entry, board) {
   guard();
   const { handle } = entry.ref;
   const session = await ctx.browser();
-  if (!(await session.cookieHeader('x.com')).includes('auth_token=')) throw new Error('X 看别人的时间线要登录，日常 Chrome 里 x.com 没登录（登录后重跑）');
+  if (!(await session.cookieHeader('x.com')).includes('auth_token=')) throw problem('author', 'X 作者作品需要登录，当前缺少访问权限', 'permission', true);
 
   await pace();
   const end = Date.parse(`${board.date}T23:59:59.999Z`);
@@ -161,18 +197,11 @@ export async function works(ctx, entry, board) {
   let used = 0;
   try {
     const limited = () => page.responses.find(rateLimited);
-    const stop = () => limitedNow(ctx);
+    const stop = () => limitedNow(ctx, limited(), user ? 'works' : 'author');
 
     const ures = await page.waitFor(() => page.responses.find((r) => USER.test(r.url)), 20_000).catch(() => null);
     if (limited()) throw stop();
-    if (!ures) throw new Error(`@${handle} 主页 20 秒没返回账号信息（X 打不开或风控）`);
-    user = ures.body?.data?.user?.result;
-    if (!user) throw new Error(`@${handle} 不存在或已改名`);
-    if (user.__typename !== 'User') throw new Error(`@${handle} 账号不可用（${user.reason ?? user.__typename}）`);
-    const sn = user.core?.screen_name ?? user.legacy?.screen_name;
-    if (sn?.toLowerCase() !== handle.toLowerCase()) throw new Error(`主页返回的账号是 @${sn}，不是榜单上的 @${handle}`);
-    if (user.privacy?.protected ?? user.legacy?.protected) throw new Error(`@${handle} 是受保护账号，看不到帖子`);
-
+    user = readUser(ures, handle);
     // 首屏的帖子是一页 20 条。发得勤的号第一页可能全在榜期之后，往下滚接着等页面自己加载，碰到榜期就停。
     // 后台标签页是 hidden 状态，X 不会加载下一页：先把它切到无头浏览器的前台（无头没有窗口，不影响用户）
     const pages = () => page.responses.filter((r) => TIMELINE.test(r.url));
@@ -184,11 +213,13 @@ export async function works(ctx, entry, board) {
         return null;
       }, i ? 10_000 : 20_000).catch(() => null);
       if (limited()) throw stop();
-      if (!res) {
-        if (!i) throw new Error(`@${handle} 主页 20 秒没返回帖子列表（日常 Chrome 里 X 的登录可能失效了）`);
-        break;
-      }
+      if (!res && i) break;
+      checkResponse(res, 'works');
       const got = tweetsOf(res.body);
+      if (!i && !got.length) throw problem('works', 'X 时间线没有可核对的帖子，窗口待核', 'works:unrecognized');
+      if (got.some(({ t }) => !t.rest_id || !t.legacy.user_id_str || !Number.isFinite(Date.parse(t.legacy.created_at)))) {
+        throw problem('works', 'X 时间线作者、日期或标识无法核对', 'works:shape');
+      }
       if (!got.length) break;
       list.push(...got);
       used++;
@@ -212,7 +243,7 @@ export async function works(ctx, entry, board) {
 
   const peak = await peakDay(ctx, handle, board).catch((e) => { ctx.log(`@${handle} 逐日涨粉取不到（${e.message}）`); return null; });
   const notes = [remember(ctx, handle, user.rest_id, user.core?.name ?? entry.name)];
-  if (!used) notes.push('主页没有帖子');
+  if (!Number.isFinite(earliest)) notes.push('主页只返回置顶作品，窗口可能不全');
   else if (earliest > end) notes.push(`主页翻了 ${used} 页还没到榜期（最早一条 ${utcISO(earliest).slice(0, 16)}），窗口内作品没取到`);
   else if (earliest > start) notes.push(`主页只取了 ${used} 页，窗口内至少 ${inWindow.length} 条`);
   return {
@@ -242,7 +273,8 @@ async function hotReplies(ctx, work) {
     await page.close();
   }
   if (!res) throw new Error('详情页 20 秒没返回回复');
-  if (rateLimited(res)) throw limitedNow(ctx);
+  if (rateLimited(res)) throw limitedNow(ctx, res, 'comments');
+  checkResponse(res, 'comments');
   const author = work.url.split('/')[3].toLowerCase();
   const replies = [];
   for (const ins of res.body?.data?.threaded_conversation_with_injections_v2?.instructions ?? []) {
@@ -262,7 +294,12 @@ async function hotReplies(ctx, work) {
 }
 
 export async function copy(ctx, work) {
-  const comments = await hotReplies(ctx, work).catch((e) => { ctx.log(`${work.id} 热门回复取不到（${e.message}）`); return []; });
+  const comments = await hotReplies(ctx, work).catch((e) => {
+    work.comments_error = e.message;
+    if (e.stop) blocked = e.message;
+    ctx.log(`${work.id} 热门回复取不到（${e.message}）`);
+    return [];
+  });
   if (!work.media?.url) {
     if (!work.desc) throw new Error('推文没有文字（纯图片或纯链接）');
     return { source: 'text', text: work.desc, comments };

@@ -1,11 +1,12 @@
 // 快手：磁力聚星（快手官方达人营销平台）「涨粉黑马榜」，免登录 HTTP，分垂类，每天 18 点更新
 // → 榜单只给昵称、聚星 starId 和头像；头像文件名里编码了快手数字 userId
 // → 快手所有网页入口（直播站、H5 分享页、新版主站）用数字 userId 开别人主页都要滑块验证码，用快手号开不用。
-//   所以先换快手号：缓存 → 新快账号详情（新榜登录，每天 10 次）→ 快手直播站站内搜索（要登录快手）
+//   所以先换快手号：缓存 → 新快账号详情（需产品权限）→ 快手直播站站内搜索（要登录快手）
 // → 按快手号在浏览器里打开快手直播站主页（免登录），页面接口给出 userId 复核身份、首屏作品
 // → 代表作再开 www.kuaishou.com 作品页补描述和精确发布时间 → 文案 = 描述 + 视频转写。
 import fs from 'node:fs';
 import path from 'node:path';
+import { checkSource, newrankError, problem, recordResult } from '../lib/source.mjs';
 import { cooldown, cooldownNote, trip } from '../lib/cooldown.mjs';
 
 export const label = '快手';
@@ -82,11 +83,9 @@ async function profile(ctx, id) {
 }
 
 // 新快（新榜快手版）账号详情：按数字 userId 给快手号。要新榜登录态（agent-chrome 专用 profile 里的 newrank.cn），
-// 免费账号每天 10 次（code 4014 = 用完）。没设快手号的作者这里给空串
+// 额度按回包记录。没设快手号的作者这里给空串
 const XK_DETAIL = 'https://gw.newrank.cn/api/xk/xdnphb/nr/cloud/ks/account/accountDetailSearch';
-let xkLeft = true;
 async function kwaiIdOf(ctx, userId) {
-  if (!xkLeft) return { why: '新快今天的 10 次查询已用完' };
   const cookie = await (await ctx.browser()).cookieHeader('gw.newrank.cn');
   if (!/(^|; )token=/.test(cookie)) return { why: '新榜未登录' };
   const res = await ctx.http.json(XK_DETAIL, {
@@ -94,8 +93,7 @@ async function kwaiIdOf(ctx, userId) {
     headers: { 'N-Token': '96a7725673b545599bb1ec18898ad603', 'Content-Type': 'application/json;charset=UTF-8', Origin: 'https://xk.newrank.cn', Referer: 'https://xk.newrank.cn/', Cookie: cookie },
     body: JSON.stringify({ uid: userId }),
   });
-  if (res.code === 4014) { xkLeft = false; return { why: '新快今天的 10 次查询已用完' }; }
-  if (res.code !== 2000) return { why: `新快返回 code=${res.code} ${res.msg ?? ''}`.trim() };
+  if (res.code !== 2000) throw newrankError('新快', 'author', res);
   const p = res.data?.profile;
   if (String(p?.userId) !== userId) return { why: '新快没收录这个账号' };
   return p.kwaiId ? { kwaiId: p.kwaiId } : { why: '作者没设快手号' };
@@ -113,14 +111,28 @@ async function resolve(ctx, entry) {
     fs.mkdirSync(path.dirname(file), { recursive: true });
     fs.writeFileSync(file, JSON.stringify({ ...cache, [userId]: id }, null, 1));
   };
-  const xk = userId in cache ? { why: cache[userId] ? '' : '作者没设快手号' } : await kwaiIdOf(ctx, userId).catch((e) => ({ why: `新快查询失败：${e.message}` }));
+  const state = ctx.state ??= {};
+  let xk = { why: cache[userId] ? '' : '作者没设快手号' };
+  if (!(userId in cache)) {
+    checkSource(state);
+    try {
+      xk = await kwaiIdOf(ctx, userId);
+      if (xk.why === '新榜未登录') throw problem('author', xk.why, 'login', true);
+      recordResult(state, userId);
+    } catch (err) {
+      const e = err.signal ? err : problem('author', `新快查询失败：${err.message}`, 'request', /HTTP (401|403|429)/.test(err.message));
+      recordResult(state, userId, e);
+      throw e;
+    }
+  }
   if (xk.kwaiId) ctx.log(`${entry.name}：新快查到快手号 ${xk.kwaiId}`);
   if (xk.why === '作者没设快手号' && !(userId in cache)) save('');
   let found;
   for (const id of new Set([cache[userId], xk.kwaiId].filter(Boolean))) {
     const p = await profile(ctx, id);
+    if (p.captcha) throw new Error('快手主页要求验证，已暂停');
     if (String(p.user?.originUserId) === userId) { found = { id, ...p }; break; }
-    ctx.log(`${entry.name}：${id} 的主页${p.captcha ? '弹了验证码' : p.user?.originUserId ? `是 userId=${p.user.originUserId}` : '不存在或没打开'}，不是 ${userId}`);
+    ctx.log(`${entry.name}：${id} 的主页${p.user?.originUserId ? `是 userId=${p.user.originUserId}` : '不存在或没打开'}，不是 ${userId}`);
   }
   found ??= await searchUser(ctx, entry, file, xk.why || '缓存里的快手号对不上');
   if (cache[userId] !== found.id) save(found.id);
@@ -143,6 +155,7 @@ async function searchUser(ctx, entry, file, why) {
   }
   for (const id of [...new Set(list.map((u) => u.principalId ?? u.id).filter(Boolean))].slice(0, 5)) {
     const p = await profile(ctx, id);
+    if (p.captcha) throw new Error('快手主页要求验证，已暂停');
     if (String(p.user?.originUserId) === entry.ref.userId) return { id, ...p };
   }
   throw new Error(`快手搜索“${entry.name}”的前几个结果里没有 userId=${entry.ref.userId} 的账号`);
@@ -189,19 +202,22 @@ async function detail(ctx, id) {
 }
 
 export async function works(ctx, entry, board) {
+  if (ctx.state?.feedError) throw new Error(ctx.state.feedError);
   const cd = cooldown('kuaishou');
   if (cd) throw new Error(`快手风控熔断中（${cooldownNote(cd)}）`);
   const { id, user, feed: data } = await resolve(ctx, entry);
   const url = `${LIVE}/profile/${id}`;
   if (!data) throw new Error('快手直播站主页 20 秒内没返回作品列表');
   // result=2：同一主页短时间内开多了会被限流，隔几分钟就好
-  if (data.result !== 1) throw new Error(`作品列表接口返回 result=${data.result}${data.result === 2 ? '（访问太频繁，过几分钟再跑）' : ''}`);
+  if (data.result === 2) ctx.state.feedError = '快手主页作品列表返回 result=2，本轮暂停';
+  if (data.result !== 1) throw new Error(ctx.state.feedError ?? `作品列表接口返回 result=${data.result}`);
 
   // 免登录只给首屏一页（十几条），按上传时间倒序
   const end = Date.parse(`${board.date}T23:59:59.999+08:00`);
   const start = end + 1 - (ctx.opts.window + 1) * DAY;
   // 主页里也会出现别人发的共创作品（作者不是本人），只算本人发的
-  const list = data.list ?? [];
+  if (!Array.isArray(data.list) || !user.id) throw new Error('快手主页作者或作品列表结构无法识别');
+  const list = data.list;
   const own = list.filter((x) => x.author?.id === user.id);
   if (own.length < list.length) ctx.log(`${entry.name}：主页首屏有 ${list.length - own.length} 条是别人发的共创作品，不计入`);
   const all = own.map(toWork);

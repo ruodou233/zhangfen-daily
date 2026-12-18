@@ -1,5 +1,6 @@
 // 抖音：飞瓜日涨粉榜（免登录 HTTP）→ 飞瓜详情页拿 uid 和逐日涨粉 → 换成 sec_uid（缓存 → 直播用户接口 → 浏览器搜抖音号）
 // → 浏览器打开创作者主页读作品列表（aweme/post 接口）→ 文案 = 简介 + 视频转写。
+import { workList } from '../lib/source.mjs';
 import fs from 'node:fs';
 import path from 'node:path';
 import { cooldown, cooldownNote, trip } from '../lib/cooldown.mjs';
@@ -167,7 +168,8 @@ export async function works(ctx, entry, board) {
       if (!i && !res) throw new Error('主页没有返回作品列表（可能是私密账号或出了验证码）');
       if (!i && res.body.status_code !== 0) throw new Error(`作品接口返回 status_code=${res.body.status_code}`);
       if (res?.body.status_code !== 0) break;
-      list.push(...(res.body.aweme_list ?? []));
+      if (i && !Array.isArray(res.body.aweme_list)) break; // 保留已取页，more 仍为真
+      list.push(...workList(res.body.aweme_list, '抖音', 'create_time'));
       used++;
       more = !!res.body.has_more;
       const oldest = Math.min(...list.filter((a) => !a.is_top).map((a) => a.create_time * 1000));
@@ -218,7 +220,8 @@ async function userWorks(ctx, entry, board) {
       if (!i && !res) throw new Error('主页没有返回作品列表（可能是私密账号或出了验证码）');
       if (!i && res.body.status_code !== 0) throw new Error(`作品接口返回 status_code=${res.body.status_code}`);
       if (res?.body.status_code !== 0) break;
-      list.push(...(res.body.aweme_list ?? []));
+      if (i && !Array.isArray(res.body.aweme_list)) break; // 保留已取页，more 仍为真
+      list.push(...workList(res.body.aweme_list, '抖音', 'create_time'));
       used++;
       more = !!res.body.has_more;
       const oldest = Math.min(...list.filter((a) => !a.is_top).map((a) => a.create_time * 1000));

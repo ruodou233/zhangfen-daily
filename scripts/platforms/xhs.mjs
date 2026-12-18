@@ -62,16 +62,33 @@ function rows(html) {
 export async function board(ctx, { category } = {}) {
   const cat = category == null ? 0 : CATEGORIES[category];
   if (cat == null) throw new Error(`千瓜没有「${category}」这个分类（可选：${Object.keys(CATEGORIES).join('、')}）`);
+  ctx.state ??= {};
+  if (ctx.state.rankError) throw ctx.state.rankError;
   const rankUrl_ = (ymd) => rankUrl(ymd, cat);
+  async function readPage(date) {
+    const res = await ctx.http.request(rankUrl_(date));
+    if (!res.ok) {
+      const err = new Error(`千瓜榜单 HTTP ${res.status}`);
+      if ([401, 403, 429].includes(res.status)) ctx.state.rankError = err;
+      throw err;
+    }
+    const html = await res.text();
+    if (!/^\d{8}$/.test(periods(html)[0])) {
+      const moved = res.redirected || (res.url && new URL(res.url).origin !== QG);
+      ctx.state.rankError = new Error(moved ? '千瓜旧入口已跳转，未取得当期榜单' : '千瓜页面无有效榜期，未取得当期榜单');
+      throw ctx.state.rankError;
+    }
+    return html;
+  }
   // 先猜昨天（北京时间）；期次列表的第一项不是它就改取那一期
   let ymd = cstISO(Date.now() - DAY).slice(0, 10).replaceAll('-', '');
-  let html = await ctx.http.text(rankUrl_(ymd));
+  let html = await readPage(ymd);
   const latest = periods(html)[0];
-  if (!latest) throw new Error('千瓜页面里没找到期次列表，榜期获取失败');
   if (latest !== ymd) {
     ctx.log(`千瓜 ${ymd} 期还没发布，改取最新一期 ${latest}`);
     ymd = latest;
-    html = await ctx.http.text(rankUrl_(ymd));
+    html = await readPage(ymd);
+    if (periods(html)[0] !== ymd) throw new Error('千瓜榜期不一致，未取得当期榜单');
   }
   const entries = rows(html);
   if (!entries.length) throw new Error(`千瓜 ${ymd} 期榜单是空表`);

@@ -1,14 +1,13 @@
 // 视频号：平台不公开粉丝数，没有哪家能给真实的涨粉榜。榜单用友望「行业排行榜·日榜」（友望指数，免登录 HTML），作者 ID 是友望的 bloggerId/key。
-// 作品走新视（xs.newrank.cn，新榜旗下）的接口，用新榜免费账号的登录态（Cookie 里的 token，和快手、公众号模块共用，见 lib/browser.mjs 的 LOGIN_PROFILE）：
-//   认人：account/completeWord 按昵称联想（不限次），取同名、行业标签一致的那个，uid 缓存在 <out>/cache/channels_user.json；
-//   作品：account/accountDetailVideoList 按窗口起止日期、按点赞取前 10 条；它的免费额度用完（4014）依次换 account/getAccountWorkVideo、
-//   video/search（按昵称搜作品），这两个只能取近 30 天点赞前 10 条。三个接口免费账号每天各 10、10、3 次，一天最多约 23 位作者；
-//   同一期榜重跑读 <out>/cache/channels_works.json，不重复扣次数。
+// 作品走新视（xs.newrank.cn，新榜旗下）的接口，用具有对应权限的账号登录态（Cookie 里的 token，和快手、公众号模块共用，见 lib/browser.mjs 的 LOGIN_PROFILE）：
+//   认人：先查本地映射，新增映射要求同名且行业标签相符，候选唯一。
+//   作品：按窗口起止日期取前 10 条。服务端明确限制时停止，同一期已缓存列表可以复用。
 // 文案 = 作品描述。新视、友望都不给视频地址，视频号原视频又是加密的，所以没有口播转写；新视免费账号也取不到热评。
 // 没走的路：友望作品接口要先过「用户信息认证」（公司名 + 营业执照），否则一律 403；视频号网页版和 finder-preview 的主页接口只在微信客户端里放行；
 // 新视的账号搜索、视频搜索每天只有 3–5 次，不够认人；友望「成长榜」和新视「暴涨视频号」排的是点赞增量，也不是涨粉。
 import fs from 'node:fs';
 import path from 'node:path';
+import { checkSource, newrankError, problem, recordResult } from '../lib/source.mjs';
 
 export const label = '视频号';
 
@@ -99,18 +98,15 @@ export async function board(ctx, { category } = {}) {
 
 const XS = 'https://gw.newrank.cn/api/xs/nr/xinshi';
 const XS_TOKEN = '8aa6367ad40f429d944aca8136ab2ee5'; // 新视前端写死的 N-Token；登录态在 Cookie 的 token 里
-const LOGIN_HINT = '新榜登录态读 ~/.agent-chrome/profile，过期后用电脑微信「文件传输助手」识别登录二维码重新登录，见 README';
 
 let cookie; // 一轮只取一次；没登录就记下原因，后面的作者直接报同样的错
 let loginError = null;
-const spent = new Set(); // 今天免费额度已用完的作品接口
-let detailSort = 'likeCount'; // 免费账号不让按点赞排（4003）就改按发布时间
 
 async function xs(ctx, api, body) {
   if (loginError) throw new Error(loginError);
   if (cookie === undefined) {
     cookie = await (await ctx.browser()).cookieHeader('gw.newrank.cn');
-    if (!/(^|; )token=/.test(cookie)) loginError = `新榜未登录，取不到视频号作品（${LOGIN_HINT}）`;
+    if (!/(^|; )token=/.test(cookie)) loginError = '当前缺少新视登录信息，取不到视频号作品';
   }
   if (loginError) throw new Error(loginError);
   await sleep(1000);
@@ -119,10 +115,8 @@ async function xs(ctx, api, body) {
     headers: { Cookie: cookie, 'N-Token': XS_TOKEN, 'Content-Type': 'application/json', Origin: 'https://xs.newrank.cn', Referer: 'https://xs.newrank.cn/' },
     body: JSON.stringify(body),
   });
-  if (j.code === 4002) {
-    loginError = `新榜登录已失效，取不到视频号作品（${LOGIN_HINT}）`;
-    throw new Error(loginError);
-  }
+  if (j.code !== 2000) throw newrankError('新视', api === 'account/completeWord' ? 'author' : 'works', j);
+  if (!Array.isArray(j.data?.list)) throw problem(api === 'account/completeWord' ? 'author' : 'works', '新视未返回可识别列表', api + ':shape');
   return j;
 }
 
@@ -130,43 +124,43 @@ async function xs(ctx, api, body) {
 async function uidOf(ctx, entry) {
   const file = path.join(ctx.opts.out, 'cache', 'channels_user.json');
   const cache = fs.existsSync(file) ? JSON.parse(fs.readFileSync(file, 'utf8')) : {};
-  if (cache[entry.ref.id]) return cache[entry.ref.id];
+  const old = cache[entry.ref.id];
+  if (old) {
+    // 旧缓存只有 uid，曾经允许同名首项，缺少匹配依据就暂不归属，也不额外查人。
+    const proof = cache._verified?.[entry.ref.id];
+    if (proof?.uid !== old || proof.name !== entry.name || !entry.ref.tag || proof.tag !== entry.ref.tag) {
+      throw problem('author', '新视缓存缺少与当前作者匹配的核验记录，映射待核');
+    }
+    return old;
+  }
+  checkSource(ctx.state);
   const j = await xs(ctx, 'account/completeWord', { keyword: entry.name });
-  const same = (j.data?.list ?? []).filter((a) => a.nickname === entry.name);
-  const hit = same.find((a) => a.authProfession === entry.ref.tag) ?? same[0];
-  if (!hit) throw new Error(`新视里没找到同名账号「${entry.name}」`);
+  const hit = uniqueAuthor(j.data.list, entry);
   fs.mkdirSync(path.dirname(file), { recursive: true });
-  fs.writeFileSync(file, JSON.stringify({ ...cache, [entry.ref.id]: hit.uid }, null, 1));
+  const proof = { uid: hit.uid, name: entry.name, tag: entry.ref.tag };
+  const verified = { ...cache._verified, [entry.ref.id]: proof };
+  fs.writeFileSync(file, JSON.stringify({ ...cache, [entry.ref.id]: hit.uid, _verified: verified }, null, 1));
   return hit.uid;
 }
 
-// 作品列表：免费账号每次最多 10 条。额度用完（4014）换下一个接口，三个都用完就报错
-const ZERO = { fixedRange: '', customizeRange: '' };
-async function videoList(ctx, entry, uid, from, to) {
-  while (!spent.has('detail')) {
-    const j = await xs(ctx, 'account/accountDetailVideoList', { day: '', startTime: from, endTime: to, uid, keyword: '', sort: detailSort, start: 1, size: 10 });
-    if (j.code === 2000) return { list: j.data?.list ?? [], count: j.data?.count ?? null, sort: detailSort };
-    if (j.code === 4003 && detailSort === 'likeCount') { detailSort = 'publishTime'; continue; }
-    if (j.code !== 4014) throw new Error(`新视作品接口返回 ${j.code} ${j.msg ?? ''}`.trim());
-    spent.add('detail');
+export function uniqueAuthor(list, entry) {
+  const hits = list.filter((a) => a.uid && a.nickname === entry.name && entry.ref.tag && a.authProfession === entry.ref.tag);
+  if (hits.length !== 1) throw problem('author', '新视同名与行业信息无法唯一确认作者');
+  return hits[0];
+}
+
+async function videoList(ctx, uid, from, to) {
+  checkSource(ctx.state);
+  const sort = 'likeCount';
+  const j = await xs(ctx, 'account/accountDetailVideoList', { day: '', startTime: from, endTime: to, uid, keyword: '', sort, start: 1, size: 10 });
+  validateVideos(j.data.list, uid);
+  return { list: j.data.list, count: j.data.count ?? null, sort };
+}
+
+function validateVideos(list, uid) {
+  if (!Array.isArray(list) || list.some((v) => !v?.videoId || (v.uid != null && String(v.uid) !== String(uid)) || !Number.isFinite(toMs(v.publishTime)))) {
+    throw problem('works', '新视作品标识、作者或日期无法核对', 'video:shape');
   }
-  if (!spent.has('work')) {
-    const j = await xs(ctx, 'account/getAccountWorkVideo', { start: 1, size: 10, sort: 'likeCount', uid, interval: '30d' });
-    if (j.code === 2000) return { list: j.data?.list ?? [], count: null, recent30: true };
-    if (j.code !== 4014) throw new Error(`新视作品接口返回 ${j.code} ${j.msg ?? ''}`.trim());
-    spent.add('work');
-  }
-  if (!spent.has('search')) {
-    const j = await xs(ctx, 'video/search', {
-      input: { keyword: entry.name, type: ['nickname'] }, videoTypeV1: '', time: '30d', startTime: '', endTime: '', province: '', city: '',
-      duration: ZERO, style: '', topic: '', req: { must: [], mustNot: [], should: [], uid: [], source: '1' }, size: 20, start: 1, sort: 'likeCount',
-      likeCount: ZERO, commentCount: ZERO, forwardCount: ZERO, authorProvince: '', authorCity: '', authorAuth: '', authorGender: '', type: [],
-    });
-    if (j.code === 2000) return { list: (j.data?.list ?? []).filter((v) => v.uid === uid), count: null, recent30: true };
-    if (j.code !== 4014) throw new Error(`新视作品接口返回 ${j.code} ${j.msg ?? ''}`.trim());
-    spent.add('search');
-  }
-  throw new Error('新视免费账号今天的作品额度已用完（三个接口每天共约 23 位作者），明天再跑');
 }
 
 // 同一期榜重跑时不重复扣次数：按榜期缓存各作者的作品列表，换了榜期就清空
@@ -189,6 +183,21 @@ function worksCache(ctx, date) {
 const toMs = (v) => Date.parse(`${String(v).replace(' ', 'T')}+08:00`);
 
 export async function works(ctx, entry, board) {
+  const state = ctx.state ??= {};
+  try {
+    const result = await collect(ctx, entry, board);
+    if (!result.from_cache) recordResult(state, entry.ref.id);
+    return result;
+  } catch (e) {
+    if (e !== state.pause) {
+      if (/HTTP (401|403|429)/.test(e.message)) Object.assign(e, { stage: 'works', stop: true, signal: 'http' });
+      recordResult(state, entry.ref.id, e);
+    }
+    throw e;
+  }
+}
+
+async function collect(ctx, entry, board) {
   const end = Date.parse(`${board.date}T23:59:59+08:00`);
   const start = end + 1000 - (ctx.opts.window + 1) * DAY;
   const from = cstISO(start).slice(0, 10);
@@ -196,14 +205,19 @@ export async function works(ctx, entry, board) {
   const cache = worksCache(ctx, board.date);
   const key = `${uid}:${from}`;
   let got = cache.get(key);
+  const from_cache = !!got;
   if (!got) {
-    got = await videoList(ctx, entry, uid, from, board.date);
+    got = await videoList(ctx, uid, from, board.date);
     cache.set(key, got);
+  } else {
+    validateVideos(got.list, uid);
   }
   const inWindow = got.list.map((v) => ({ v, ms: toMs(v.publishTime) })).filter((x) => x.ms >= start && x.ms <= end);
   const by = got.sort === 'publishTime' ? '最新' : '点赞前';
   ctx.log(`${entry.name}：新视${got.recent30 ? '近 30 天' : '窗口内'}${by} ${got.list.length} 条${got.count != null ? `（共 ${got.count} 条）` : ''}，窗口内 ${inWindow.length} 条`);
   return {
+    from_cache,
+    works_source: 'xinshi',
     // 认证看榜单上的角标：蓝 = 企业 / 机构，黄 = 个人认证，没有角标算个人；灰色认不出
     creator: {
       id: `youwant:${entry.ref.id}`, name: entry.name, url: `${YW}/home/#/blogger/detail/${entry.ref.id}/${entry.ref.key}`, followers: null,
@@ -226,6 +240,7 @@ export async function works(ctx, entry, board) {
       };
     }),
     note: [
+      got.count == null && got.list.length >= 10 ? '新视只给窗口内前 10 条，可能不全' : '',
       got.count > got.list.length ? `新视免费账号只给窗口内${by} ${got.list.length} 条（共 ${got.count} 条）` : '',
       got.recent30 ? '新视按近 30 天点赞前 10 条取，窗口内的可能不全' : '',
     ].filter(Boolean).join('；'),

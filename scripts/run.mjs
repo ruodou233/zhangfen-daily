@@ -5,12 +5,14 @@
 //                      [--top 10] [--copy 2] [--window 14] [--budget-min 60] [--chrome-profile <Chrome 用户数据目录>] [--python <解释器>]
 // 平台按列表顺序进 --concurrency 个并发槽；默认顺序把纯 HTTP 的平台和浏览器重的平台交错开。转写全局排队，一次一个。
 // 额外专精（lib/focus.mjs）= 分类涨粉榜 + 关注账号，和该平台的全站榜在同一个槽里接着跑：全站榜 → 各专精的分类榜 → 各专精的关注账号。
-// 同一作者同一天在几处出现只采一次。跑完调用 curate.mjs 更新精选库，日报里列出当天新入选的；来自采集清单的专精另写竞对数据包。
+// 同一作者同一作品窗口在几处出现只采一次。跑完调用 curate.mjs 更新精选库，日报里列出当天新入选的；来自采集清单的专精另写竞对数据包。
 import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { parseArgs } from 'node:util';
+import { assess, stat } from './lib/quality.mjs';
+import { whoKey, sameAuthor, reuse, windowIndex } from './lib/identity.mjs';
 import * as http from './lib/http.mjs';
 import { launchBrowser, closeAllBrowsers } from './lib/browser.mjs';
 import { createAsr, killAsr } from './lib/asr.mjs';
@@ -134,7 +136,7 @@ function pickReps(works, peak, n, tz, platform) {
   return picks;
 }
 
-// 在榜天数：和前一天的 data.json 按作者 ID（没有就按名字）比对；前一天没有日报就都从 1 算。
+// 在榜天数：和前一天的 data.json 按稳定标识比对；前一天没有日报就都从 1 算。
 // 同一期榜没更新（榜期和昨天一样）时沿用昨天的天数，不加 1
 function markStreaks(result) {
   const yesterday = shift(result.date, -1);
@@ -146,43 +148,40 @@ function markStreaks(result) {
     const same = !!p.board && q?.board?.date === p.board.date;
     if (same) p.board.unchanged = true;
     for (const e of p.entries) {
-      const o = q?.entries.find((x) => (e.creator?.id != null && String(x.creator?.id) === String(e.creator.id)) || x.name === e.name);
+      const o = q?.entries.find((x) => sameAuthor(e, x));
       e.streak = o ? (o.streak ?? 1) + (same ? 0 : 1) : 1;
     }
   }
 }
 
-// 同一平台里认作者：榜单给的稳定 ID（mid、飞瓜详情页、千瓜头像、频道 ID……），没有就用名字。
-// 采过之后再按 creator.id 和主页链接最后一段登记，这样关注账号（主页链接给的 sec_uid / user_id / mid）也能认出是同一个人
-const whoKey = (entry) => { const r = entry.ref ?? {}; return `ref:${r.mid ?? r.detail ?? r.avatar ?? r.id ?? r.userId ?? r.handle ?? entry.name}`; };
 const authorKeys = (e) => [
   e.creator?.id != null && `id:${e.creator.id}`,
   e.creator?.url && `id:${e.creator.url.split(/[?#]/)[0].replace(/\/$/, '').split('/').pop()}`,
 ].filter(Boolean);
 function remember(seen, e, where, keys = []) { for (const k of [...keys, ...authorKeys(e)]) if (!seen.has(k)) seen.set(k, { e, where }); }
-function reuse(e, first) {
-  const { creator, works, peak, error } = first.e;
-  Object.assign(e, { creator, works, peak, error, same_as: `${first.where}${first.e.rank ? ` #${first.e.rank}` : ''}` });
-}
-
 // 采一位作者：作品列表 →（需要时）补详情 → 代表作 → 文案。e 是榜上条目或关注账号，结果写回 e
 async function collect(mod, ctx, e, entry, board, platform, tz, result, who) {
+  e.window_end = board.date;
+  e.collected_at = now().toISOString();
   try {
     const w = await mod.works(ctx, entry, board);
-    Object.assign(e, { creator: w.creator, works: w.works ?? [], note: w.note || undefined, peak: w.peak ?? undefined });
+    if (!w.creator || !Array.isArray(w.works)) throw new Error('作者或作品列表结构无法识别');
+    Object.assign(e, { creator: w.creator, works_source: w.works_source, incomplete: w.incomplete, works: w.works, note: w.note || undefined, peak: w.peak ?? undefined });
   } catch (err) {
     e.error = err.message;
+    e.failure_stage = err.stage;
     ctx.log(`${who} 失败：${err.message}`);
     return;
   }
-  ctx.log(`${who}：窗口内 ${e.works.length} 条`);
+  ctx.log(`${who}：窗口内取得 ${e.works.length} 条${e.note ? '（' + e.note + '）' : ''}`);
   // 列表里没有时长的平台（小红书、快手）：只给点赞前 K 条补详情，再按门槛选代表作
   if (mod.enrich) {
     const k = mod.ENRICH_TOP ?? ctx.opts.copy + 3;
     try {
       await mod.enrich(ctx, [...e.works].sort(byLikes).slice(0, k));
     } catch (err) {
-      e.error = err.message; // 风控之类，整位作者停下
+      e.error = err.message;
+      e.failure_stage = 'detail';
       ctx.log(`${who} 失败：${err.message}`);
       return;
     }
@@ -209,30 +208,35 @@ async function collect(mod, ctx, e, entry, board, platform, tz, result, who) {
   }
 }
 
-// p 是一个榜（全站榜或某个专精的分类榜）；seen 在同一平台的各个榜和关注账号之间共用，同一作者只采一次
-async function runBoard(mod, ctx, p, result, seen) {
+// p 是一个榜（全站榜或某个专精的分类榜）；同一平台内，同一作者、同一窗口共用一次结果
+async function runBoard(mod, ctx, p, result, indexes) {
   const b = await mod.board(ctx, p.category ? { category: p.category } : undefined);
   p.board = { date: b.date, period: b.period, url: b.url, tz: b.tz ?? TZ };
+  const seen = windowIndex(indexes, b.date, p.board.tz, ctx.opts.window);
   const where = p.focus ? `${p.focus}·${p.category}榜` : '全站榜';
   ctx.log(`${where} 榜期 ${b.date}（${b.period}），${b.entries.length} 位`);
-  for (const entry of b.entries) {
-    const e = { ...entry };
-    p.entries.push(e);
-    const first = seen.get(whoKey(entry));
+  // 先保留原排名；单作者确认只调整处理次序，名单和数量不变。
+  const pending = b.entries.map((entry) => ({ entry, e: { ...entry } }));
+  p.entries.push(...pending.map(({ e }) => e));
+  const queue = mod.collectionOrder ? mod.collectionOrder(ctx, pending) : pending;
+  for (const { entry, e } of queue) {
+    const key = whoKey(entry);
+    const first = key && seen.get(key);
     if (first) {
       reuse(e, first);
       ctx.log(`${where} #${entry.rank} ${entry.name}：已在${first.where}采过`);
       continue;
     }
     if (Date.now() > ctx.deadline) { e.error = '预算用完，跳过'; result.budget_exhausted = true; continue; }
-    seen.set(whoKey(entry), { e, where });
+    if (key) seen.set(key, { e, where });
     await collect(mod, ctx, e, entry, b, p.name, p.board.tz, result, `#${entry.rank} ${entry.name}`);
     remember(seen, e, where);
   }
 }
 
 // 关注账号：按主页链接取作品，逻辑和榜单作者一致；没有榜期，作品窗口按今天算
-async function runAccount(mod, ctx, x, result, seen, day) {
+async function runAccount(mod, ctx, x, result, indexes, day) {
+  const seen = windowIndex(indexes, day, TZ, ctx.opts.window);
   const where = `${x.focus}·关注`;
   if (Date.now() > ctx.deadline) { x.error = '预算用完，跳过'; result.budget_exhausted = true; return; }
   let ref;
@@ -243,14 +247,15 @@ async function runAccount(mod, ctx, x, result, seen, day) {
     ctx.log(`${where} ${x.input.name} 失败：${err.message}`);
     return;
   }
-  const first = Object.values(ref).map((v) => seen.get(`id:${v}`)).find(Boolean);
+  const ids = Object.entries(ref).filter(([field, value]) => value && ['mid', 'secUid', 'userId', 'biz', 'account'].includes(field)).map(([, v]) => v);
+  const first = ids.map((v) => seen.get(`id:${v}`)).find(Boolean);
   if (first) {
     reuse(x, first);
     ctx.log(`${where} ${x.input.name}：已在${first.where}采过`);
     return;
   }
   await collect(mod, ctx, x, { name: x.input.name, ref, followers: null }, { date: day }, x.platform, TZ, result, `${where} ${x.input.name}`);
-  remember(seen, x, where, Object.values(ref).map((v) => `id:${v}`));
+  remember(seen, x, where, ids.map((v) => `id:${v}`));
 }
 
 async function main() {
@@ -282,12 +287,12 @@ async function main() {
     let session;
     const label = mod.label ?? name;
     const ctx = {
-      opts, deadline, http,
+      opts, deadline, http, day, state: {},
       log: (m) => log(label, m),
       asr: (input, o = {}) => asr(input, { ...o, log: (m) => log(label, `转写：${m}`) }),
       browser: () => (session ??= launchBrowser({ chromeProfile: opts.chromeProfile })),
     };
-    const seen = new Map();
+    const indexes = new Map();
     try {
       for (const p of boards) {
         p.label = label;
@@ -302,7 +307,7 @@ async function main() {
         }
         const t = Date.now();
         try {
-          await runBoard(mod, { ...ctx, opts: p.focus ? { ...opts, top: p.top } : opts }, p, result, seen);
+          await runBoard(mod, { ...ctx, opts: p.focus ? { ...opts, top: p.top } : opts }, p, result, indexes);
         } catch (e) {
           Object.assign(p, { status: 'failed', error: e.message });
           log(label, `${p.category ?? '全站'}榜失败：${e.message}`);
@@ -313,7 +318,7 @@ async function main() {
       for (const x of accounts) {
         x.label = label;
         if (!mod.parseUrl) { x.skipped = '这个平台暂不支持自动采集'; continue; }
-        await runAccount(mod, ctx, x, result, seen, day);
+        await runAccount(mod, ctx, x, result, indexes, day);
       }
     } finally {
       if (session) await (await session.catch(() => null))?.close();
@@ -362,6 +367,7 @@ async function main() {
     f.pack = path.join(dir, lists.length > 1 ? `竞对数据包-${f.name}-${day}.json` : `竞对数据包-${day}.json`);
     writePack(opts.out, f.pack, f, result);
   }
+  assess(result, opts.out);
   writeData(dir, result);
   let picks = [];
   try {
@@ -371,17 +377,9 @@ async function main() {
     log('精选', `失败：${e.message}`);
   }
   const report = writeReport(dir, result, picks);
-  const stat = (p) => {
-    const ok = p.entries.filter((e) => e.creator && !e.same_as);
-    const works = ok.flatMap((e) => e.works);
-    return {
-      status: p.status, board_date: p.board?.date ?? null, entries: p.entries.length, authors: ok.length,
-      works: works.length, copies: works.filter((w) => w.copy?.chars).length, no_speech: works.filter((w) => w.copy?.chars === 0).length, elapsed_s: p.elapsed_s ?? 0,
-      ...(p.error ? { error: p.error } : {}),
-    };
-  };
   const summary = {
     date: day,
+    generated_at: result.generated_at, window: result.opts.window, by_platform: result.by_platform,
     elapsed_s: result.elapsed_s,
     budget_exhausted: result.budget_exhausted,
     report,

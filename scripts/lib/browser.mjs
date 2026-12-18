@@ -2,6 +2,7 @@
 // 只用 Node 内置 WebSocket / child_process。临时目录名带属主 pid，run.mjs 启动时据此清理残留。
 import { spawn, execFileSync } from 'node:child_process';
 import fs from 'node:fs';
+import { resetTime } from './x-result.mjs';
 import os from 'node:os';
 import path from 'node:path';
 
@@ -182,7 +183,10 @@ function makePage(cdp, targetId, sessionId, capture) {
     if (m.sessionId !== sessionId || !capture.length) return;
     if (m.method === 'Network.responseReceived') {
       const { url, status } = m.params.response;
-      if (capture.some((re) => re.test(url))) hits.set(m.params.requestId, { url, status });
+      if (capture.some((re) => re.test(url))) {
+        const reset_at = resetTime(m.params.response.headers);
+        hits.set(m.params.requestId, { url, status, reset_at });
+      }
     } else if (m.method === 'Network.loadingFinished' && hits.has(m.params.requestId)) {
       const hit = hits.get(m.params.requestId);
       hits.delete(m.params.requestId);

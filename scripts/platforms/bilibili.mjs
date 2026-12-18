@@ -3,6 +3,7 @@
 // → AI 字幕，没有字幕就取音频转写；热评取热度排序前 10 条。
 // api.bilibili.com 的请求都放在无头浏览器的一个空白页里 fetch（真浏览器指纹 + 登录态）：
 // Node 直连投稿列表会间歇 412，打开空间页截请求又会被部分账号的主页重定向打断。
+import { workList } from '../lib/source.mjs';
 import { createHash } from 'node:crypto';
 
 export const label = 'B站';
@@ -150,7 +151,7 @@ export async function works(ctx, entry, board) {
   const org = official == null ? null : official === 1;
   const data = await api(ctx, '/x/space/wbi/arc/search',
     { mid, ps: 30, pn: 1, order: 'pubdate', platform: 'web', web_location: 1550101, order_avoided: 'true', ...DM }, { signed: true });
-  const vlist = data.list?.vlist ?? [];
+  const vlist = workList(data?.list?.vlist, 'B站', 'created');
 
   const end = dayStart(shift(board.date, 1)) - 1;
   const start = dayStart(shift(board.date, -ctx.opts.window));
@@ -160,6 +161,9 @@ export async function works(ctx, entry, board) {
   const peakTo = peak && dayStart(shift(peak.date, 1)) - 1;
   const extra = peak ? inWindow.slice(MAX_WORKS).filter((v) => v.created >= peakFrom && v.created <= peakTo) : [];
   const notes = [];
+  if ((vlist.length === 30 || data.page?.count > vlist.length) && vlist.every((v) => v.created > start)) {
+    notes.push('B站首屏未覆盖窗口起点，可能不全');
+  }
   if (inWindow.length > MAX_WORKS) {
     notes.push(`窗口内 ${inWindow.length}${inWindow.length === vlist.length ? '+' : ''} 条，只取最近 ${MAX_WORKS} 条${extra.length ? `和峰值日前后 ${extra.length} 条` : ''}`);
   }

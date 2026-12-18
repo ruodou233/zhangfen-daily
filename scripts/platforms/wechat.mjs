@@ -11,7 +11,6 @@ const WWW = 'https://www.newrank.cn';
 const TOKEN = '3b2f8f99af0545cc989cfae76477d9bf'; // 新榜前端包里的公开 N-Token
 const DAY = 86_400_000;
 const CST = 8 * 3_600_000;
-const LOGIN_HINT = '新榜登录态读 ~/.agent-chrome/profile，过期后用电脑微信「文件传输助手」识别登录二维码重新登录，见 README';
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const cstISO = (ms) => new Date(ms + CST).toISOString().replace(/\.\d+Z$/, '+08:00');
@@ -112,7 +111,7 @@ async function newrankCookie(ctx) {
       headers: { Cookie: cookie, Origin: WWW, Referer: `${WWW}/` },
     }).catch(() => null);
     login = { cookie, ok: /(^|; )token=/.test(cookie) && j?.value != null && j.value !== -999 };
-    if (!login.ok) ctx.log(`新榜未登录，文章列表改用百度收录（只找得到一部分）；${LOGIN_HINT}即可取新榜的文章列表`);
+    if (!login.ok) ctx.log('新榜文章列表不可确认，改用百度收录（只找得到一部分）');
   }
   return login.ok ? login.cookie : null;
 }
@@ -138,7 +137,7 @@ async function newrankArticles(ctx, account, cookie) {
   const seen = new Set();
   const all = [...(v.realTimeArticles ?? []), ...(v.articles ?? [])].flat(Infinity).filter(Boolean);
   const list = all.filter((x) => /^https?:/.test(x.url ?? '') && !seen.has(x.url) && seen.add(x.url));
-  if (all.length && !list.length) throw new Error('新榜返回的文章没有链接（账号权限不够）');
+  if (all.length && !list.length) throw new Error('新榜返回的文章没有链接，原因待核');
   return list.map((x) => {
     const url = x.url.replace(/^http:/, 'https:').replace(/#.*$/, '');
     return {
@@ -203,6 +202,15 @@ async function baiduSearch(ctx, q, biz, start, end) {
   });
 }
 
+// 新榜只返回近期样本，百度只覆盖已收录文章。仅当列表确实覆盖起点才可能完整。
+export function articleWindow(list, start, end, source) {
+  const times = list.map((w) => Date.parse(w.published_at));
+  const works = list.filter((_, i) => times[i] >= start && times[i] <= end);
+  const incomplete = source === 'baidu' || !works.length || !times.some((t) => t <= start)
+    || times.some((t) => !Number.isFinite(t));
+  return { works, works_source: source, incomplete };
+}
+
 export async function works(ctx, entry, board) {
   const end = Date.parse(`${board.date}T23:59:59+08:00`);
   const start = end + 1000 - (ctx.opts.window + 1) * DAY;
@@ -221,16 +229,17 @@ export async function works(ctx, entry, board) {
   if (newrankDown) note = newrankDown;
   const from = list ? '新榜' : '百度';
   list ??= await baiduArticles(ctx, name, biz, start, end);
-  const inWindow = list.filter((w) => { const t = Date.parse(w.published_at); return t >= start && t <= end; });
-  if (from === '百度' && !note) note = '新榜未登录，文章来自百度收录，可能不全';
-  ctx.log(`${entry.name}：${from}文章 ${list.length} 篇，窗口内 ${inWindow.length} 篇`);
+  const result = articleWindow(list, start, end, from === '新榜' ? 'newrank' : 'baidu');
+  if (from === '新榜' && result.incomplete) note = '新榜仅提供近期文章，取数窗口可能不全';
+  if (from === '百度' && !note) note = '新榜文章列表未取得，来自百度收录，可能不全';
+  ctx.log(`${entry.name}：${from}文章 ${list.length} 篇，窗口内 ${result.works.length} 篇`);
   return {
     // id 用 __biz（榜单和文章链接都有，微信号可能改）；主页链接：新榜账号详情（登录后可看），关注账号没有新榜 uuid 就用微信号
     creator: {
       id: biz ?? account, name, followers: null, org: entry.ref.org ?? null,
       url: entry.ref.id ? `${WWW}/profile/gongzhonghao/${entry.ref.id}` : account ? `${WWW}/new/?account=${account}` : null,
     },
-    works: inWindow,
+    ...result,
     note,
   };
 }
